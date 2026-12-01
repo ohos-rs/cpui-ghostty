@@ -1,0 +1,70 @@
+[package]
+name = "cpui-ghostty"
+version = "0.1.0"
+description = "Low-memory, high-performance Ghostty (libghostty-vt) terminal integration for CPUI."
+edition = "2024"
+rust-version = "1.96"
+license = "Apache-2.0"
+repository = "https://github.com/ohos-rs/cpui-ghostty"
+readme = "README.md"
+keywords = ["cpui", "ghostty", "terminal", "vt", "pty"]
+categories = ["gui", "command-line-interface"]
+
+[features]
+default = ["pty", "kitty-graphics"]
+# Native pseudo-terminal spawning with bounded backpressure and coalesced CPUI wakeups.
+pty = ["dep:portable-pty"]
+# Kitty Graphics Protocol inline image decoding (RGBA/RGB/Gray/PNG) rendered on CPU.
+kitty-graphics = ["ghostty-vt/kitty-graphics", "ghostty-vt/png"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+cpui = "0.1.2"
+unicode-width = "0.2"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ghostty-vt = { version = "0.9.0", default-features = false }
+portable-pty = { version = "0.9", optional = true }
+
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.rustdoc]
+broken_intra_doc_links = "warn"
+private_intra_doc_links = "warn"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
+missing_safety_doc = "warn"
+undocumented_unsafe_blocks = "warn"
+doc_markdown = "warn"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.dev.package.cpui-render]
+opt-level = 2
+
+[profile.release]
+opt-level = 2
+lto = "fat"
+codegen-units = 1
+strip = true
+
+[[example]]
+name = "terminal"
+required-features = ["pty"]
+
+[[example]]
+name = "split_terminals"
+required-features = ["pty"]

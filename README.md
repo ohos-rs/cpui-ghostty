@@ -1,0 +1,115 @@
+# cpui-ghostty
+
+High-performance, low-memory Ghostty (`libghostty-vt`) terminal widget and VT engine for [CPUI](https://github.com/DEEIX-AI/cpui).
+
+Combines **Ghostty's native `libghostty-vt` parser/state engine** (as used in `nsh-ghostty`) with **Winc-grade pure-CPU cell rendering & typography polish** directly over CPUI's `Frame` and `GlyphCache` — with zero GPU context overhead and verified **zero heap allocations** in steady-state idle and incremental frames.
+
+## Highlights
+
+- **Pure-CPU, zero-GPU footprint**: Paints directly onto `cpui::Frame` (`cell_char`, `cell_text`, `cell_sequence`, `cell_ligatures`, `rect_clipped`, `stroke`, `pixels_scaled`), sharing CPUI's glyph cache and horizontal-band parallel compositor without initializing a GPU device.
+- **Zero-allocation steady state**:
+  - In-place 2-pass `ViewportBuffer` row slot pool (`RowId` + pre-update terminal row dirty tracking) reuses untouched rows across both partial updates (`97.3%` hit rate) and scrolling (`94.6%` hit rate) with zero `Arc` / `HashMap` churn.
+  - Inline 64-entry direct-mapped ligature probe cache eliminates repeated `cpui-render` ligature cache allocations on non-ligated operators and fonts.
+  - `CustomOptions::new().opaque().revision(rev)` skips background fill and reports **0.0 damaged pixels** on idle frames.
+- **Bounded memory**:
+  - Lazy paged `libghostty-vt` scrollback governed by `scrollback_lines` + adaptive byte ceiling (`scrollback_max_bytes`).
+  - Bounded LRU RGBA texture cache for Kitty Graphics Protocol (`kitty-graphics` feature).
+  - Backpressured `256 KiB` PTY queue (`pty` feature) with lock-free idle fast path, zero-alloc buffer swap, and coalesced `cpui::Waker` wakeups.
+  - `Terminal::shrink_to_fit()` reclaims scratch buffers, inactive image caches, and idle DEC 2026 capture state when backgrounded.
+- **Complete terminal protocol & UX**:
+  - Full `libghostty-vt` emulation: TrueColor, 256-color palette, SGR bold/italic/faint/inverse/invisible/strikethrough/overline, all 5 underline styles (single, double, curly, dotted, dashed), DEC 2026 synchronized output hold, alternate screen, bracketed paste, focus reporting (DEC 1004), Kitty keyboard protocol + xterm fallback, SGR/X10/UTF-8/URXVT mouse encoding.
+  - Winc-grade pixel-exact geometric rendering for Unicode Block Elements (`U+2580..=259F`) and Powerline separators (`U+E0B0..=E0BF`), plus WCAG 2.1 minimum contrast enforcement that leaves graphic shapes unadjusted.
+  - Native CPUI focus, Tab capture (keeps focus inside the terminal for shell completion), OS IME composition with inline preedit & exact cursor candidate positioning, AccessKit `Role::Terminal`, word/line/drag selection, OSC 52 clipboard write/read, OSC 8 + auto URL/`path:line[:col]` link detection, OSC 133 semantic prompt navigation, full-text scrollback search, binary snapshot/restore, and drag-and-drop shell-quoted file paths.
+  - Built-in theme presets (`TokyoNight`, `CatppuccinMocha`, `CatppuccinLatte`, `OneDark`, `Dracula`, `SolarizedDark`, `SolarizedLight`, `Auto`) plus `ThemeSource::FollowCpui` and custom themes.
+
+## Quick Start
+
+```rust
+use cpui::{App, Frame, Options, Rect, Ui};
+use cpui_ghostty::prelude::*;
+
+struct ShellApp {
+    terminal: Terminal,
+}
+
+impl App for ShellApp {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        let resp = self.terminal.show(ui);
+        if let Some(title) = resp.title_changed {
+            ui.set_title(title);
+        }
+        if !resp.alive {
+            ui.quit();
+        }
+    }
+
+    fn paint(&mut self, tag: u32, frame: &mut Frame<'_>, rect: Rect) {
+        self.terminal.paint_if(tag, frame, rect);
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let config = TerminalConfig::new()
+        .theme_preset(TerminalThemeName::TokyoNight)
+        .font_size(14.0)
+        .minimum_contrast(4.5);
+    let terminal = Terminal::spawn_shell(config)?;
+    cpui::run(Options::new("CPUI Ghostty").size(960, 620), ShellApp { terminal })?;
+    Ok(())
+}
+```
+
+### Multi-Pane / Split Terminals
+
+Give each `Terminal` a distinct `with_tag(u32)` and dispatch in `App::paint` with `paint_if`:
+
+```rust
+fn paint(&mut self, tag: u32, frame: &mut Frame<'_>, rect: Rect) {
+    let _ = self.left.paint_if(tag, frame, rect)
+        || self.right.paint_if(tag, frame, rect);
+}
+```
+
+Run the included examples:
+
+```bash
+cargo run --example terminal
+cargo run --example split_terminals
+```
+
+## Feature Flags
+
+| Feature | Default | Description |
+| --- | --- | --- |
+| `pty` | Yes | Local pseudo-terminal spawning via `portable-pty` with bounded backpressure queue and coalesced `cpui::Waker`. |
+| `kitty-graphics` | Yes | Inline Kitty Graphics Protocol (`APC G`) with PNG/RGB/RGBA decoding and bounded LRU texture cache across all 3 z-layers. |
+
+Build headless / remote-only (SSH, WebSocket, embedded log viewer) with minimal dependencies:
+
+```toml
+cpui-ghostty = { version = "0.1.0", default-features = false }
+```
+
+## Measured Performance & Memory
+
+Measured on Apple Silicon (`cargo test --release --test perf -- --nocapture` and `cargo test --test zero_alloc`):
+
+| Metric | Measured Result |
+| --- | --- |
+| VT 2 MiB TrueColor ANSI stream throughput | **340 MB/s** (`5.9 ms` for 2 MiB, 10,030 rows) |
+| 125×37 CPUI Offscreen 1-row partial frame | **570 µs avg / 646 µs p95** (`97.3%` row cache hit) |
+| 125×37 CPUI Offscreen 1-line scrolling frame | **290 µs avg / 466 µs p95** (`94.6%` row cache hit) |
+| 125×37 retained `ViewportBuffer` heap memory | **15.8 KiB** |
+| 10k scrollback full-text search | **7.6 ms** (20/20 matches) |
+| 10k scrollback CRC binary snapshot encode / restore | **591 µs** (402 KiB) / **1.36 ms** |
+| Steady-state idle frames (16 frames, `CountingAllocator`) | **0 heap allocations**, **0.0 damaged pixels** |
+| Steady-state incremental redraw frames (16 frames, `CountingAllocator`) | **0 heap allocations** |
+
+## Architecture
+
+- [`src/engine.rs`](src/engine.rs): `GhosttyEngine` wrapping `ghostty-vt` with 2-pass reusable `ViewportBuffer` slot pool, DEC 2026 synchronized hold capture, bounded LRU Kitty Graphics cache, OSC 8/52/133, search, selection, link detection, and CRC binary snapshots.
+- [`src/render.rs`](src/render.rs): Direct zero-alloc `cpui::Frame` renderer with inline ligature probe cache, pixel-exact Block Elements & Powerline vector geometry, 5 underline styles, WCAG 2.1 contrast adjustment, inverted-ink cursor, inline IME preedit, scrollbar, and 3-layer Kitty image compositing.
+- [`src/widget.rs`](src/widget.rs): `Terminal` CPUI widget pairing `Ui::custom(..., CustomOptions::new().opaque().revision(rev))` with a zero-command `Ui::canvas` overlay for focus/Tab capture/IME/AccessKit, plus a shared ~2 Hz lazy blink scheduler (0% CPU when unfocused).
+- [`src/input.rs`](src/input.rs): `cpui::Input` → `ghostty-vt` key/paste/file-drop translator with `Ctrl+Space` synthetic-space deduplication and platform copy/paste shortcuts.
+- [`src/pty.rs`](src/pty.rs): Bounded `256 KiB` backpressured `PtySession` with 128 KiB stack worker threads, `xterm-ghostty` terminfo setup, and coalesced `cpui::Waker`.
+- [`src/theme.rs`](src/theme.rs) & [`src/config.rs`](src/config.rs): Theme presets, `cpui::Theme` adapter, WCAG 2.1 contrast helpers, and low-memory `TerminalConfig`.
