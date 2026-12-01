@@ -108,6 +108,43 @@ pub struct TerminalConfig {
     pub kitty_image_cache_entries: usize,
     /// Maximum total RGBA bytes retained in the Kitty Graphics CPU cache.
     pub kitty_image_cache_bytes: usize,
+    /// Maximum raw Kitty Graphics storage bytes retained inside `libghostty-vt` per screen
+    /// (`0` disables Kitty Graphics storage entirely; defaults to `32 MiB`).
+    pub kitty_storage_limit_bytes: u64,
+    /// Allow Kitty Graphics images to be loaded from arbitrary local files (`t=f`, disabled by
+    /// default for security).
+    pub kitty_allow_file_transfer: bool,
+    /// Allow Kitty Graphics images to be loaded from POSIX shared memory (`t=s`, disabled by
+    /// default for security).
+    pub kitty_allow_shared_mem_transfer: bool,
+    /// Optional directory from which Kitty Graphics temporary file transfers (`t=t`) are allowed.
+    pub kitty_temp_file_dir: Option<String>,
+    /// Optional maximum APC buffer size for Kitty Graphics payloads (`None` uses Ghostty's
+    /// default).
+    pub kitty_apc_max_bytes: Option<usize>,
+    /// Maximum bytes accepted in an OSC 52 / OSC 5522 clipboard write (`None` uses Ghostty's
+    /// default; defaults to `1 MiB` to bound memory).
+    pub clipboard_write_max_bytes: Option<usize>,
+    /// Timeout in milliseconds before a stalled DEC 2026 synchronized output hold is
+    /// automatically released (`0` disables the timeout; Ghostty defaults to `1000` ms).
+    pub sync_output_timeout_ms: u64,
+    /// Pull lines back from scrollback when growing terminal height during resize.
+    pub resize_pull_scrollback: bool,
+    /// Respond to XTWINOPS title queries (CSI 21 t; disabled by default for security).
+    pub title_report: bool,
+    /// Respond to size queries (CSI 14/16/18 t) and DEC 2048 in-band resize reports.
+    pub size_reports: bool,
+    /// Optional bytes written back in response to ENQ (`0x05`).
+    pub enquiry_response: Option<Vec<u8>>,
+    /// Bound triple-click line selection at OSC 133 semantic prompt transitions so selecting a
+    /// command line skips the prompt prefix.
+    pub semantic_prompt_line_selection: bool,
+    /// Disable OS IME composition while `libghostty-vt` marks the cursor as a password input
+    /// field, preventing candidate popups from leaking passwords.
+    pub protect_password_input: bool,
+    /// Allow idle incremental scrollback page compression via `libghostty-vt` (and full
+    /// compression during [`Terminal::shrink_to_fit`](crate::Terminal::shrink_to_fit)).
+    pub auto_compress_scrollback: bool,
     /// Hard byte ceiling for unread PTY output before applying reader backpressure.
     pub pty_pending_max_bytes: usize,
     /// Accessible label exposed to AccessKit assistive technology.
@@ -141,6 +178,20 @@ impl Default for TerminalConfig {
             scroll_to_bottom_on_input: true,
             kitty_image_cache_entries: 32,
             kitty_image_cache_bytes: 16 * 1024 * 1024,
+            kitty_storage_limit_bytes: 32 * 1024 * 1024,
+            kitty_allow_file_transfer: false,
+            kitty_allow_shared_mem_transfer: false,
+            kitty_temp_file_dir: None,
+            kitty_apc_max_bytes: Some(32 * 1024 * 1024),
+            clipboard_write_max_bytes: Some(1024 * 1024),
+            sync_output_timeout_ms: 1_000,
+            resize_pull_scrollback: true,
+            title_report: false,
+            size_reports: true,
+            enquiry_response: None,
+            semantic_prompt_line_selection: true,
+            protect_password_input: true,
+            auto_compress_scrollback: true,
             pty_pending_max_bytes: 256 * 1024,
             aria_label: String::from("Terminal"),
         }
@@ -307,6 +358,64 @@ impl TerminalConfig {
     #[must_use]
     pub fn show_scrollbar(mut self, show: bool) -> Self {
         self.show_scrollbar = show;
+        self
+    }
+
+    /// Sets the `libghostty-vt` raw Kitty Graphics storage limit in bytes (`0` disables Kitty
+    /// Graphics storage).
+    #[must_use]
+    pub fn kitty_storage_limit_bytes(mut self, bytes: u64) -> Self {
+        self.kitty_storage_limit_bytes = bytes;
+        self
+    }
+
+    /// Sets whether Kitty Graphics file (`t=f`) and shared-memory (`t=s`) transfers are permitted.
+    #[must_use]
+    pub fn kitty_local_transfers(mut self, allow_file: bool, allow_shm: bool) -> Self {
+        self.kitty_allow_file_transfer = allow_file;
+        self.kitty_allow_shared_mem_transfer = allow_shm;
+        self
+    }
+
+    /// Sets the allowed temporary-file directory for Kitty Graphics (`t=t`) transfers.
+    #[must_use]
+    pub fn kitty_temp_file_dir(mut self, dir: Option<impl Into<String>>) -> Self {
+        self.kitty_temp_file_dir = dir.map(Into::into);
+        self
+    }
+
+    /// Sets the DEC 2026 synchronized output hold timeout in milliseconds (`0` disables).
+    #[must_use]
+    pub fn sync_output_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.sync_output_timeout_ms = timeout_ms;
+        self
+    }
+
+    /// Sets whether growing terminal height pulls lines back from scrollback.
+    #[must_use]
+    pub fn resize_pull_scrollback(mut self, enabled: bool) -> Self {
+        self.resize_pull_scrollback = enabled;
+        self
+    }
+
+    /// Sets whether OSC 133 prompt transitions bound triple-click line selection.
+    #[must_use]
+    pub fn semantic_prompt_line_selection(mut self, enabled: bool) -> Self {
+        self.semantic_prompt_line_selection = enabled;
+        self
+    }
+
+    /// Sets whether OS IME composition is suspended during password input.
+    #[must_use]
+    pub fn protect_password_input(mut self, enabled: bool) -> Self {
+        self.protect_password_input = enabled;
+        self
+    }
+
+    /// Sets whether idle incremental scrollback page compression is enabled.
+    #[must_use]
+    pub fn auto_compress_scrollback(mut self, enabled: bool) -> Self {
+        self.auto_compress_scrollback = enabled;
         self
     }
 

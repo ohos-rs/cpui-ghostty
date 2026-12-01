@@ -30,12 +30,17 @@ use ghostty_vt::{
     render::{self, CellIterator, CursorVisualStyle, Dirty, RowIterator},
     screen::{CellContentTag, CellWide, RowSemanticPrompt, Screen},
     search::Search,
-    selection::{self, FormatOptions, SelectLineOptions, SelectWordOptions, Selection},
+    selection::{
+        self, FormatOptions, SelectLineOptions, SelectWordBetweenOptions, SelectWordOptions,
+        Selection,
+    },
     snapshot,
     style::{Palette, RgbColor, StyleColor, Underline},
     terminal::{
-        ClipboardWritePolicy, ColorScheme, CursorStyle as VtCursorStyle, Mode, Point,
-        PointCoordinate, PointSpace, ProgressState as VtProgressState, ScrollViewport,
+        ClipboardWritePolicy, ColorScheme, CompressionActivity,
+        CompressionMode as VtCompressionMode, CompressionResult as VtCompressionResult,
+        CursorStyle as VtCursorStyle, Mode, ModeKind, Point, PointCoordinate, PointSpace,
+        ProgressState as VtProgressState, ScrollViewport,
     },
 };
 
@@ -313,6 +318,39 @@ impl CachedRow {
     }
 }
 
+/// Output format supported by `libghostty-vt`'s terminal formatter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FormatKind {
+    /// Plain UTF-8 text without escape sequences.
+    #[default]
+    Plain,
+    /// VT/ANSI escape stream preserving colors, styles, and OSC 8 hyperlinks.
+    Vt,
+    /// HTML markup with inline CSS styles.
+    Html,
+}
+
+/// Amount of scrollback page memory compression to perform in `libghostty-vt`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CompressionMode {
+    /// Bounded incremental compression step suitable for idle frame scheduling.
+    #[default]
+    Incremental,
+    /// Synchronously inspect and compress every currently eligible scrollback page.
+    Full,
+}
+
+/// Outcome of a `libghostty-vt` scrollback memory compression pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CompressionResult {
+    /// Page reclamation/compression is not supported on this target.
+    Unsupported,
+    /// More incremental compression work remains.
+    Pending,
+    /// All currently eligible pages have been processed.
+    Complete,
+}
+
 /// Render-ready cursor state in viewport coordinates.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ViewportCursor {
@@ -326,6 +364,8 @@ pub struct ViewportCursor {
     pub in_viewport: bool,
     /// Whether the cursor requests blinking.
     pub blinking: bool,
+    /// Whether `libghostty-vt` classifies the cursor as resting inside a password input field.
+    pub password_input: bool,
     /// Visual cursor shape.
     pub style: CursorStyle,
     /// True when the cursor rests on the trailing half of a wide character.
@@ -620,6 +660,7 @@ impl ViewportBuffer {
                 visible: true,
                 in_viewport: true,
                 blinking: false,
+                password_input: false,
                 style: CursorStyle::Block,
                 at_wide_tail: false,
             },
@@ -839,6 +880,69 @@ impl Osc52ReadScanner {
     }
 }
 
+/// Persistent terminal policies re-applied across `new()` and `restore_snapshot()`.
+#[derive(Clone, Debug)]
+struct TerminalPolicies {
+    clipboard_write_max_bytes: Option<usize>,
+    resize_pull_scrollback: bool,
+    title_report: bool,
+    size_reports: bool,
+    enquiry_response: Option<Vec<u8>>,
+    semantic_prompt_line_selection: bool,
+    sync_output_timeout_ms: u64,
+    #[cfg(feature = "kitty-graphics")]
+    kitty_storage_limit_bytes: u64,
+    #[cfg(feature = "kitty-graphics")]
+    kitty_allow_file_transfer: bool,
+    #[cfg(feature = "kitty-graphics")]
+    kitty_allow_shared_mem_transfer: bool,
+    #[cfg(feature = "kitty-graphics")]
+    kitty_temp_file_dir: Option<String>,
+    #[cfg(feature = "kitty-graphics")]
+    kitty_apc_max_bytes: Option<usize>,
+}
+
+impl TerminalPolicies {
+    fn from_config(config: &TerminalConfig) -> Self {
+        Self {
+            clipboard_write_max_bytes: config.clipboard_write_max_bytes,
+            resize_pull_scrollback: config.resize_pull_scrollback,
+            title_report: config.title_report,
+            size_reports: config.size_reports,
+            enquiry_response: config.enquiry_response.clone(),
+            semantic_prompt_line_selection: config.semantic_prompt_line_selection,
+            sync_output_timeout_ms: config.sync_output_timeout_ms,
+            #[cfg(feature = "kitty-graphics")]
+            kitty_storage_limit_bytes: config.kitty_storage_limit_bytes,
+            #[cfg(feature = "kitty-graphics")]
+            kitty_allow_file_transfer: config.kitty_allow_file_transfer,
+            #[cfg(feature = "kitty-graphics")]
+            kitty_allow_shared_mem_transfer: config.kitty_allow_shared_mem_transfer,
+            #[cfg(feature = "kitty-graphics")]
+            kitty_temp_file_dir: config.kitty_temp_file_dir.clone(),
+            #[cfg(feature = "kitty-graphics")]
+            kitty_apc_max_bytes: config.kitty_apc_max_bytes,
+        }
+    }
+
+    fn apply_to(&self, term: &mut Terminal) {
+        let _ = term.set_clipboard_write_max_bytes(self.clipboard_write_max_bytes);
+        let _ = term.set_resize_pull_scrollback(self.resize_pull_scrollback);
+        let _ = term.set_title_report(self.title_report);
+        term.set_size_reports(self.size_reports);
+        term.set_enquiry_response(self.enquiry_response.clone());
+        #[cfg(feature = "kitty-graphics")]
+        {
+            let _ = term.set_kitty_image_storage_limit(self.kitty_storage_limit_bytes);
+            let _ = term.set_kitty_image_from_file_allowed(self.kitty_allow_file_transfer);
+            let _ =
+                term.set_kitty_image_from_shared_mem_allowed(self.kitty_allow_shared_mem_transfer);
+            let _ = term.set_kitty_image_temp_file_dir(self.kitty_temp_file_dir.as_deref());
+            let _ = term.set_apc_max_bytes_kitty(self.kitty_apc_max_bytes);
+        }
+    }
+}
+
 /// High-performance, low-memory terminal emulation engine backed by Ghostty's `libghostty-vt`.
 pub struct GhosttyEngine {
     term: Terminal,
@@ -880,6 +984,8 @@ pub struct GhosttyEngine {
     last_prompt_row: Option<usize>,
     cols: u16,
     rows: u16,
+    cell_width_px: u32,
+    cell_height_px: u32,
     max_scrollback_lines: usize,
     max_scrollback_bytes: usize,
     force_rebuild: bool,
@@ -889,6 +995,10 @@ pub struct GhosttyEngine {
     grapheme_scratch: String,
     search_scratch: Vec<HighlightSpan>,
     hold_capture: Rc<RefCell<HoldCapture>>,
+    hold_started_ms: Option<u64>,
+    policies: TerminalPolicies,
+    last_compression_activity: Option<CompressionActivity>,
+    compression_pending: bool,
     last_sync_reused: usize,
     last_sync_extracted: usize,
 }
@@ -902,12 +1012,16 @@ impl GhosttyEngine {
     pub fn new(config: &TerminalConfig, theme: TerminalTheme) -> Self {
         let cols = config.initial_cols.max(1);
         let rows = config.initial_rows.max(1);
+        let cell_width_px = (config.font_size * 0.6).round().max(1.0) as u32;
+        let cell_height_px = (config.font_size * config.line_height).round().max(1.0) as u32;
         let max_scrollback_lines = config.scrollback_lines;
         let max_scrollback_bytes = config.effective_scrollback_bytes();
+        let policies = TerminalPolicies::from_config(config);
 
         let mut term =
             Terminal::new(TerminalOptions { cols, rows, max_scrollback: max_scrollback_bytes })
                 .expect("libghostty-vt terminal allocation failed");
+        let _ = term.resize(cols, rows, cell_width_px, cell_height_px);
         let _ = term.set_scrollback_max_lines(Some(max_scrollback_lines));
         let _ = term.set_continuation_max_bytes(65_536);
         term.set_xtversion(Some(format!("cpui-ghostty {}", env!("CARGO_PKG_VERSION"))));
@@ -916,6 +1030,7 @@ impl GhosttyEngine {
         } else {
             ClipboardWritePolicy::Deny
         });
+        policies.apply_to(&mut term);
         apply_theme_to_terminal(&mut term, &theme);
         let _ = term.set_default_cursor_style(Some(to_vt_cursor_style(config.cursor_style)));
         let _ = term.set_default_cursor_blink(Some(config.cursor_blink));
@@ -977,6 +1092,8 @@ impl GhosttyEngine {
             last_prompt_row: None,
             cols,
             rows,
+            cell_width_px,
+            cell_height_px,
             max_scrollback_lines,
             max_scrollback_bytes,
             force_rebuild: true,
@@ -986,6 +1103,10 @@ impl GhosttyEngine {
             grapheme_scratch: String::with_capacity(64),
             search_scratch: Vec::new(),
             hold_capture,
+            hold_started_ms: None,
+            policies,
+            last_compression_activity: None,
+            compression_pending: false,
             last_sync_reused: 0,
             last_sync_extracted: 0,
         }
@@ -1007,6 +1128,33 @@ impl GhosttyEngine {
         apply_theme_to_terminal(&mut self.term, &self.theme);
         self.viewport.prev_ids.clear();
         self.force_rebuild = true;
+    }
+
+    /// Replaces the active [`TerminalTheme`] and, if dark/light polarity changed while DEC mode
+    /// 2031 (`COLOR_SCHEME_REPORT`) is enabled, appends the unsolicited `CSI ? 997 ; 1|2 n`
+    /// report to `out` and returns `true`.
+    pub fn set_theme_with_report(&mut self, theme: TerminalTheme, out: &mut Vec<u8>) -> bool {
+        let was_dark = self.theme.background.is_dark();
+        let now_dark = theme.background.is_dark();
+        self.set_theme(theme);
+        if was_dark != now_dark && self.is_color_scheme_reporting() {
+            self.encode_color_scheme_report(now_dark, out)
+        } else {
+            false
+        }
+    }
+
+    /// Encodes a DEC 2031 / CSI ? 997 color-scheme report (`dark = true` -> `ESC [ ? 997 ; 1 n`,
+    /// `dark = false` -> `ESC [ ? 997 ; 2 n`) into `out`.
+    pub fn encode_color_scheme_report(&self, dark: bool, out: &mut Vec<u8>) -> bool {
+        let scheme = if dark { ColorScheme::Dark } else { ColorScheme::Light };
+        let mut buf = [0u8; 16];
+        if let Ok(len) = scheme.encode_report(&mut buf) {
+            out.extend_from_slice(&buf[..len]);
+            true
+        } else {
+            false
+        }
     }
 
     /// Configures the default cursor style and blink flag (used on DECSCUSR 0).
@@ -1063,6 +1211,15 @@ impl GhosttyEngine {
             self.osc52_scanner.scan(bytes, true, out_events);
         }
 
+        self.drain_events(out_events);
+    }
+
+    /// Drains any pending side-effect events queued inside `libghostty-vt` (for example DEC 2048
+    /// in-band resize reports emitted by [`Self::resize`]).
+    pub fn drain_events(&mut self, out_events: &mut Vec<TerminalEvent>) {
+        if !self.term.has_events() {
+            return;
+        }
         for ev in self.term.events() {
             match ev {
                 VtEvent::PtyWrite(data) => out_events.push(TerminalEvent::PtyWrite(data)),
@@ -1089,6 +1246,9 @@ impl GhosttyEngine {
                     });
                 }
                 VtEvent::RenderHold(held) => {
+                    if !held {
+                        self.hold_started_ms = None;
+                    }
                     out_events.push(TerminalEvent::RenderHold(held));
                 }
             }
@@ -1114,19 +1274,33 @@ impl GhosttyEngine {
     ) -> bool {
         let cols = cols.max(1);
         let rows = rows.max(1);
+        let cell_width_px = cell_width_px.max(1);
+        let cell_height_px = cell_height_px.max(1);
+        if cols == self.cols
+            && rows == self.rows
+            && cell_width_px == self.cell_width_px
+            && cell_height_px == self.cell_height_px
+            && self.has_synced_once
+        {
+            return false;
+        }
         if cols == self.cols && rows == self.rows && self.has_synced_once {
-            // Still update pixel dimensions if cell size changed (for TIOCGWINSZ / CSI 14t / Kitty).
+            self.cell_width_px = cell_width_px;
+            self.cell_height_px = cell_height_px;
             let _ = self.term.resize(cols, rows, cell_width_px, cell_height_px);
             return false;
         }
         self.cols = cols;
         self.rows = rows;
+        self.cell_width_px = cell_width_px;
+        self.cell_height_px = cell_height_px;
         let _ = self.term.resize(cols, rows, cell_width_px, cell_height_px);
         {
             let mut hold = self.hold_capture.borrow_mut();
             hold.held = false;
             hold.clear_capture();
         }
+        self.hold_started_ms = None;
         self.last_prompt_row = None;
         self.viewport.prev_ids.clear();
         self.force_rebuild = true;
@@ -1144,6 +1318,9 @@ impl GhosttyEngine {
             hold.held = false;
             hold.clear_capture();
         }
+        self.hold_started_ms = None;
+        self.last_compression_activity = None;
+        self.compression_pending = false;
         self.last_prompt_row = None;
         self.osc52_scanner.reset();
         #[cfg(feature = "kitty-graphics")]
@@ -1241,6 +1418,161 @@ impl GhosttyEngine {
     #[inline]
     pub fn is_render_held(&self) -> bool {
         self.term.mode(Mode::SYNC_OUTPUT).unwrap_or(false)
+    }
+
+    /// Forces an active DEC 2026 synchronized output hold to end by resetting `Mode::SYNC_OUTPUT`.
+    ///
+    /// Returns `true` if a hold was active and released.
+    pub fn release_render_hold(&mut self) -> bool {
+        if !self.is_render_held() {
+            self.hold_started_ms = None;
+            return false;
+        }
+        let _ = self.term.set_mode(Mode::SYNC_OUTPUT, false);
+        {
+            let mut hold = self.hold_capture.borrow_mut();
+            hold.held = false;
+            hold.clear_capture();
+        }
+        self.hold_started_ms = None;
+        self.term_mutated = true;
+        true
+    }
+
+    /// Updates the DEC 2026 synchronized output timeout clock.
+    ///
+    /// `libghostty-vt` has no internal clock and never releases a stalled `\x1b[?2026h` hold on
+    /// its own. Call this with a monotonic `now_ms` before [`Self::sync_viewport`]. When the hold
+    /// exceeds `TerminalConfig::sync_output_timeout_ms`, it automatically resets
+    /// `Mode::SYNC_OUTPUT` and returns `None`; while still held within the deadline, it returns
+    /// `Some(remaining_ms)` so the UI can schedule a wakeup.
+    pub fn update_render_hold_clock(&mut self, now_ms: u64) -> Option<u64> {
+        if !self.is_render_held() {
+            self.hold_started_ms = None;
+            return None;
+        }
+        let timeout = self.policies.sync_output_timeout_ms;
+        if timeout == 0 {
+            return None;
+        }
+        let start = *self.hold_started_ms.get_or_insert(now_ms);
+        let elapsed = now_ms.saturating_sub(start);
+        if elapsed >= timeout {
+            self.release_render_hold();
+            None
+        } else {
+            Some(timeout - elapsed)
+        }
+    }
+
+    /// Returns `true` when DEC mode 2031 (unsolicited dark/light color-scheme reports) is active.
+    #[inline]
+    pub fn is_color_scheme_reporting(&self) -> bool {
+        self.term.mode(Mode::COLOR_SCHEME_REPORT).unwrap_or(false)
+    }
+
+    /// Returns `true` when DEC mode 2048 (in-band resize reporting) is active.
+    #[inline]
+    pub fn is_in_band_resize(&self) -> bool {
+        self.term.mode(Mode::IN_BAND_RESIZE).unwrap_or(false)
+    }
+
+    /// Returns `true` when DEC mode 2027 (Unicode grapheme-cluster width mode) is active.
+    #[inline]
+    pub fn is_grapheme_cluster_mode(&self) -> bool {
+        self.term.mode(Mode::GRAPHEME_CLUSTER).unwrap_or(false)
+    }
+
+    /// Returns `true` when `libghostty-vt` classifies the cursor as inside a password input field.
+    #[inline]
+    pub fn is_password_input(&self) -> bool {
+        self.viewport.cursor.password_input
+    }
+
+    /// Returns `true` when the cursor sits inside an OSC 133 shell prompt region.
+    #[inline]
+    pub fn is_cursor_at_prompt(&self) -> bool {
+        self.term.is_cursor_at_prompt().unwrap_or(false)
+    }
+
+    /// Returns `true` when the VT parser is currently at the ground state.
+    #[inline]
+    pub fn is_vt_ground(&self) -> bool {
+        self.term.is_vt_ground().unwrap_or(true)
+    }
+
+    /// Returns `true` if `libghostty-vt` recorded a VT processing error on recent input.
+    #[inline]
+    pub fn has_vt_processing_error(&self) -> bool {
+        self.term.has_vt_processing_error().unwrap_or(false)
+    }
+
+    /// Queries an arbitrary DEC private mode number (`CSI ? <mode> h/l`).
+    #[inline]
+    pub fn dec_mode(&self, mode: u16) -> bool {
+        self.term.mode(Mode::new(mode, ModeKind::Dec)).unwrap_or(false)
+    }
+
+    /// Queries an arbitrary ANSI mode number (`CSI <mode> h/l`).
+    #[inline]
+    pub fn ansi_mode(&self, mode: u16) -> bool {
+        self.term.mode(Mode::new(mode, ModeKind::Ansi)).unwrap_or(false)
+    }
+
+    /// Sets or resets an arbitrary DEC private mode number (`CSI ? <mode> h/l`).
+    pub fn set_dec_mode(&mut self, mode: u16, value: bool) -> bool {
+        let ok = self.term.set_mode(Mode::new(mode, ModeKind::Dec), value).is_ok();
+        if ok {
+            self.term_mutated = true;
+        }
+        ok
+    }
+
+    /// Sets or resets an arbitrary ANSI mode number (`CSI <mode> h/l`).
+    pub fn set_ansi_mode(&mut self, mode: u16, value: bool) -> bool {
+        let ok = self.term.set_mode(Mode::new(mode, ModeKind::Ansi), value).is_ok();
+        if ok {
+            self.term_mutated = true;
+        }
+        ok
+    }
+
+    /// Runs `libghostty-vt` scrollback page memory compression (`Incremental` or `Full`).
+    pub fn compress(&mut self, mode: CompressionMode) -> CompressionResult {
+        let vt_mode = match mode {
+            CompressionMode::Incremental => VtCompressionMode::Incremental,
+            CompressionMode::Full => VtCompressionMode::Full,
+        };
+        let res = self
+            .term
+            .compress(vt_mode)
+            .map(from_vt_compression_result)
+            .unwrap_or(CompressionResult::Unsupported);
+        self.compression_pending = res == CompressionResult::Pending;
+        if let Ok(act) = self.term.compression_activity() {
+            self.last_compression_activity = Some(act);
+        }
+        res
+    }
+
+    /// Runs a single bounded incremental compression step only when `libghostty-vt`'s
+    /// `compression_activity()` changed or a previous incremental pass returned `Pending`.
+    ///
+    /// Performs O(1) work and zero allocations when no new scrollback pages are eligible.
+    pub fn compress_incremental_if_needed(&mut self) -> CompressionResult {
+        let Ok(act) = self.term.compression_activity() else {
+            return CompressionResult::Unsupported;
+        };
+        if !self.compression_pending && self.last_compression_activity == Some(act) {
+            return CompressionResult::Complete;
+        }
+        self.compress(CompressionMode::Incremental)
+    }
+
+    /// Returns the number of scrollback rows above the active screen.
+    #[inline]
+    pub fn scrollback_rows(&self) -> usize {
+        self.term.scrollback_rows().unwrap_or(0)
     }
 
     /// Returns `true` when any Kitty keyboard protocol flags are enabled on the active screen.
@@ -1471,17 +1803,155 @@ impl GhosttyEngine {
         }
     }
 
-    /// Selects the full logical line containing viewport row `row`.
-    pub fn select_line(&mut self, row: u16) {
+    /// Selects the word containing viewport cell `(col, row)` using custom boundary codepoints.
+    pub fn select_word_with_boundaries(&mut self, col: u16, row: u16, boundaries: &[char]) -> bool {
         let pt = Point::Viewport(PointCoordinate {
-            x: 0,
+            x: col.min(self.cols().saturating_sub(1)),
             y: u32::from(row.min(self.rows().saturating_sub(1))),
         });
         if let Ok(grid_ref) = self.term.grid_ref(pt)
-            && let Ok(Some(sel)) = self.term.select_line(SelectLineOptions::new(grid_ref))
+            && let Ok(Some(sel)) = self
+                .term
+                .select_word(SelectWordOptions::new(grid_ref).with_boundary_codepoints(boundaries))
         {
             let _ = self.term.set_selection(Some(&sel));
             self.force_rebuild = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Extends a double-click-and-drag word selection smoothly between `(anchor_col, anchor_row)`
+    /// and `(end_col, end_row)` using `libghostty-vt`'s `select_word_between` algorithm.
+    pub fn select_word_drag(
+        &mut self,
+        anchor_col: u16,
+        anchor_row: u16,
+        end_col: u16,
+        end_row: u16,
+    ) {
+        let max_x = self.cols().saturating_sub(1);
+        let max_y = u32::from(self.rows().saturating_sub(1));
+        let a_pt = Point::Viewport(PointCoordinate {
+            x: anchor_col.min(max_x),
+            y: u32::from(anchor_row).min(max_y),
+        });
+        let e_pt = Point::Viewport(PointCoordinate {
+            x: end_col.min(max_x),
+            y: u32::from(end_row).min(max_y),
+        });
+        let (Ok(a1), Ok(e1), Ok(e2), Ok(a2)) = (
+            self.term.grid_ref(a_pt),
+            self.term.grid_ref(e_pt),
+            self.term.grid_ref(e_pt),
+            self.term.grid_ref(a_pt),
+        ) else {
+            return;
+        };
+        let fwd =
+            self.term.select_word_between(SelectWordBetweenOptions::new(a1, e1)).ok().flatten();
+        let rev =
+            self.term.select_word_between(SelectWordBetweenOptions::new(e2, a2)).ok().flatten();
+        match (fwd, rev) {
+            (Some(s_fwd), Some(s_rev)) => {
+                let ordered_fwd =
+                    s_fwd.to_ordered(&self.term, selection::Order::Forward).unwrap_or(s_fwd);
+                let ordered_rev =
+                    s_rev.to_ordered(&self.term, selection::Order::Forward).unwrap_or(s_rev);
+                let forward_drag = (end_row, end_col) >= (anchor_row, anchor_col);
+                let combined = if forward_drag {
+                    Selection::new(ordered_fwd.start(), ordered_rev.end(), false)
+                } else {
+                    Selection::new(ordered_rev.start(), ordered_fwd.end(), false)
+                };
+                let _ = self.term.set_selection(Some(&combined));
+                self.force_rebuild = true;
+            }
+            (Some(sel), None) | (None, Some(sel)) => {
+                let _ = self.term.set_selection(Some(&sel));
+                self.force_rebuild = true;
+            }
+            (None, None) => {
+                self.select_range(anchor_col, anchor_row, end_col, end_row, false);
+            }
+        }
+    }
+
+    /// Selects the full logical line containing viewport row `row` (bounding at OSC 133 prompt
+    /// transitions when `TerminalConfig::semantic_prompt_line_selection` is enabled).
+    pub fn select_line(&mut self, row: u16) {
+        self.select_line_at(0, row);
+    }
+
+    /// Selects the logical line containing viewport cell `(col, row)`, respecting OSC 133 semantic
+    /// prompt boundaries when configured.
+    pub fn select_line_at(&mut self, col: u16, row: u16) {
+        let pt = Point::Viewport(PointCoordinate {
+            x: col.min(self.cols().saturating_sub(1)),
+            y: u32::from(row.min(self.rows().saturating_sub(1))),
+        });
+        if let Ok(grid_ref) = self.term.grid_ref(pt) {
+            let opts = SelectLineOptions::new(grid_ref)
+                .with_semantic_prompt_boundary(self.policies.semantic_prompt_line_selection);
+            if let Ok(Some(sel)) = self.term.select_line(opts) {
+                let _ = self.term.set_selection(Some(&sel));
+                self.force_rebuild = true;
+            }
+        }
+    }
+
+    /// Extends a triple-click-and-drag line selection from `anchor_row` to `end_row`.
+    pub fn select_line_range(&mut self, anchor_row: u16, end_row: u16) {
+        let max_y = u32::from(self.rows().saturating_sub(1));
+        let top = u32::from(anchor_row.min(end_row)).min(max_y);
+        let bot = u32::from(anchor_row.max(end_row)).min(max_y);
+        let semantic = self.policies.semantic_prompt_line_selection;
+        let top_sel = self
+            .term
+            .grid_ref(Point::Viewport(PointCoordinate { x: 0, y: top }))
+            .ok()
+            .and_then(|g| {
+                self.term
+                    .select_line(SelectLineOptions::new(g).with_semantic_prompt_boundary(semantic))
+                    .ok()
+                    .flatten()
+            });
+        let bot_sel = self
+            .term
+            .grid_ref(Point::Viewport(PointCoordinate { x: 0, y: bot }))
+            .ok()
+            .and_then(|g| {
+                self.term
+                    .select_line(SelectLineOptions::new(g).with_semantic_prompt_boundary(semantic))
+                    .ok()
+                    .flatten()
+            });
+        if let (Some(ts), Some(bs)) = (top_sel, bot_sel) {
+            let t_ord = ts.to_ordered(&self.term, selection::Order::Forward).unwrap_or(ts);
+            let b_ord = bs.to_ordered(&self.term, selection::Order::Forward).unwrap_or(bs);
+            let combined = Selection::new(t_ord.start(), b_ord.end(), false);
+            let _ = self.term.set_selection(Some(&combined));
+            self.force_rebuild = true;
+        }
+    }
+
+    /// Selects the OSC 133 command output block containing viewport cell `(col, row)`.
+    ///
+    /// Returns `true` if a semantic command output block was found and selected.
+    pub fn select_output(&mut self, col: u16, row: u16) -> bool {
+        let pt = Point::Viewport(PointCoordinate {
+            x: col.min(self.cols().saturating_sub(1)),
+            y: u32::from(row.min(self.rows().saturating_sub(1))),
+        });
+        if let Ok(grid_ref) = self.term.grid_ref(pt)
+            && let Ok(Some(sel)) = self.term.select_output(grid_ref)
+        {
+            let _ = self.term.set_selection(Some(&sel));
+            self.force_rebuild = true;
+            true
+        } else {
+            false
         }
     }
 
@@ -1508,9 +1978,15 @@ impl GhosttyEngine {
 
     /// Returns the plain text of the active selection, if any.
     pub fn selection_text(&self) -> Option<String> {
+        self.format_selection(FormatKind::Plain, true)
+    }
+
+    /// Formats the active selection as [`FormatKind::Plain`], [`FormatKind::Vt`] (ANSI escapes),
+    /// or [`FormatKind::Html`].
+    pub fn format_selection(&self, format: FormatKind, unwrap: bool) -> Option<String> {
         let opts = FormatOptions::new()
-            .with_emit_format(fmt::Format::Plain)
-            .with_unwrap(true)
+            .with_emit_format(to_vt_format(format))
+            .with_unwrap(unwrap)
             .with_trim(true);
         let bytes = self.term.format_selection_alloc(opts).ok()??;
         Some(String::from_utf8_lossy(&bytes).into_owned())
@@ -1651,7 +2127,31 @@ impl GhosttyEngine {
 
     /// Returns plain text of the entire buffer including scrollback.
     pub fn full_text(&self) -> String {
-        let opts = fmt::FormatterOptions::new().with_format(fmt::Format::Plain).with_trim(true);
+        self.format_screen(FormatKind::Plain, false)
+    }
+
+    /// Formats the terminal buffer as [`FormatKind::Plain`], [`FormatKind::Vt`] (preserving
+    /// ANSI colors, styles, palette, modes, cursor, and OSC 8 hyperlinks), or [`FormatKind::Html`].
+    pub fn format_screen(&self, format: FormatKind, unwrap: bool) -> String {
+        let mut opts = fmt::FormatterOptions::new()
+            .with_format(to_vt_format(format))
+            .with_unwrap(unwrap)
+            .with_trim(true);
+        if format == FormatKind::Vt {
+            opts = opts
+                .with_palette(true)
+                .with_modes(true)
+                .with_scrolling_region(true)
+                .with_tabstops(true)
+                .with_pwd(true)
+                .with_keyboard(true)
+                .with_cursor(true)
+                .with_style(true)
+                .with_hyperlink(true)
+                .with_protection(true)
+                .with_kitty_keyboard(true)
+                .with_charsets(true);
+        }
         let Ok(mut formatter) = fmt::Formatter::new(&self.term, opts) else {
             return self.screen_text();
         };
@@ -1659,6 +2159,12 @@ impl GhosttyEngine {
             Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
             Err(_) => self.screen_text(),
         }
+    }
+
+    /// Returns the unfinished VT parser continuation bytes recorded by `libghostty-vt` (useful for
+    /// lossless session handoff or snapshot resume when the parser was mid-sequence).
+    pub fn continuation(&self) -> Vec<u8> {
+        self.term.continuation().unwrap_or_default()
     }
 
     /// Encodes a CRC-protected binary snapshot of the full terminal state.
@@ -1671,9 +2177,48 @@ impl GhosttyEngine {
         if bytes.is_empty() {
             return false;
         }
-        let Ok(mut restored) = snapshot::Decoder::from_slice(bytes).decode() else {
+        let Ok(restored) = snapshot::Decoder::from_slice(bytes).decode() else {
             return false;
         };
+        self.install_restored_terminal(restored)
+    }
+
+    /// Restores terminal state progressively page-by-page from a binary snapshot, invoking
+    /// `on_progress(rows_restored, estimated_total_rows)` after each history page is loaded.
+    pub fn restore_snapshot_with_progress(
+        &mut self,
+        bytes: &[u8],
+        mut on_progress: impl FnMut(u64, Option<u64>),
+    ) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
+        let mut decoder = snapshot::Decoder::from_slice(bytes);
+        if decoder.ready().is_err() {
+            return false;
+        }
+        let total = decoder.history_rows_primary().ok().flatten();
+        let mut restored_rows = 0u64;
+        loop {
+            match decoder.next_page() {
+                Ok(Some(snapshot::Progress::Page { rows, .. })) => {
+                    restored_rows = restored_rows.saturating_add(rows as u64);
+                    on_progress(restored_rows, total);
+                }
+                Ok(Some(snapshot::Progress::Image { .. })) => {
+                    on_progress(restored_rows, total);
+                }
+                Ok(None) => break,
+                Err(_) => return false,
+            }
+        }
+        let Some(restored) = decoder.into_terminal() else {
+            return false;
+        };
+        self.install_restored_terminal(restored)
+    }
+
+    fn install_restored_terminal(&mut self, mut restored: Terminal) -> bool {
         let _ = restored.set_scrollback_max_bytes(Some(self.max_scrollback_bytes));
         let _ = restored.set_scrollback_max_lines(Some(self.max_scrollback_lines));
         let _ = restored.set_continuation_max_bytes(65_536);
@@ -1683,6 +2228,7 @@ impl GhosttyEngine {
         } else {
             ClipboardWritePolicy::Deny
         });
+        self.policies.apply_to(&mut restored);
         apply_theme_to_terminal(&mut restored, &self.theme);
         let _ =
             restored.set_default_cursor_style(Some(to_vt_cursor_style(self.default_cursor_style)));
@@ -1702,6 +2248,9 @@ impl GhosttyEngine {
         self.search_query.clear();
         self.search_dirty = false;
         self.hold_capture = hold_capture;
+        self.hold_started_ms = None;
+        self.last_compression_activity = None;
+        self.compression_pending = false;
         self.last_prompt_row = None;
         self.osc52_scanner.reset();
         #[cfg(feature = "kitty-graphics")]
@@ -1842,12 +2391,67 @@ impl GhosttyEngine {
 
     /// Encodes a clipboard reply for an OSC 52 `?` query (`\x1b]52;c;<base64>\x1b\\`).
     pub fn encode_clipboard_read_reply(&self, text: &str) -> Vec<u8> {
+        self.encode_clipboard_read_reply_for("c", text)
+    }
+
+    /// Encodes a clipboard reply targeting a specific OSC 52 `location` (e.g. `"c"` or `"p"`).
+    pub fn encode_clipboard_read_reply_for(&self, location: &str, text: &str) -> Vec<u8> {
+        let loc = if location.is_empty() { "c" } else { location };
         let encoded = base64_encode(text.as_bytes());
-        let mut out = Vec::with_capacity(encoded.len() + 10);
-        out.extend_from_slice(b"\x1b]52;c;");
+        let mut out = Vec::with_capacity(encoded.len() + loc.len() + 9);
+        out.extend_from_slice(b"\x1b]52;");
+        out.extend_from_slice(loc.as_bytes());
+        out.push(b';');
         out.extend_from_slice(encoded.as_bytes());
         out.extend_from_slice(b"\x1b\\");
         out
+    }
+
+    /// Fast O(1) check whether any native Kitty Graphics images have been uploaded.
+    #[cfg(feature = "kitty-graphics")]
+    #[inline]
+    pub fn has_native_kitty_graphics(&self) -> bool {
+        self.term.kitty_graphics().ok().and_then(|g| g.generation().ok()).is_some_and(|g| g > 0)
+    }
+
+    /// Advances playing Kitty Graphics animations (GIF/APNG) to `now_ms` and returns the remaining
+    /// delay in milliseconds until the next animation frame is due, or `None` when idle.
+    #[cfg(feature = "kitty-graphics")]
+    pub fn tick_kitty_animations(&mut self, now_ms: u64) -> Option<u64> {
+        let gen_before = self.term.kitty_graphics().ok().and_then(|g| g.generation().ok());
+        let next_due_ms = self.term.tick_kitty_animations(now_ms).ok().flatten();
+        let gen_after = self.term.kitty_graphics().ok().and_then(|g| g.generation().ok());
+        if gen_after != gen_before {
+            // Invalidate image placement generation without forcing text row re-extraction.
+            self.last_image_gen = self.last_image_gen.wrapping_sub(1);
+        }
+        next_due_ms.map(|due| due.saturating_sub(now_ms).max(1))
+    }
+
+    /// Returns the configured `libghostty-vt` raw Kitty Graphics storage limit in bytes.
+    #[cfg(feature = "kitty-graphics")]
+    pub fn kitty_storage_limit(&self) -> u64 {
+        self.term.kitty_image_storage_limit().unwrap_or(self.policies.kitty_storage_limit_bytes)
+    }
+
+    /// Updates the `libghostty-vt` raw Kitty Graphics storage limit in bytes (`0` disables Kitty
+    /// Graphics storage and evicts existing images).
+    #[cfg(feature = "kitty-graphics")]
+    pub fn set_kitty_storage_limit(&mut self, limit_bytes: u64) {
+        self.policies.kitty_storage_limit_bytes = limit_bytes;
+        let _ = self.term.set_kitty_image_storage_limit(limit_bytes);
+        if limit_bytes == 0 {
+            self.image_cache.clear();
+            self.image_cache_bytes = 0;
+            self.last_image_gen = self.last_image_gen.wrapping_sub(1);
+        }
+    }
+
+    /// Updates the allowed directory for Kitty Graphics temporary file transfers (`t=t`).
+    #[cfg(feature = "kitty-graphics")]
+    pub fn set_kitty_temp_file_dir(&mut self, dir: Option<&str>) {
+        self.policies.kitty_temp_file_dir = dir.map(str::to_owned);
+        let _ = self.term.set_kitty_image_temp_file_dir(dir);
     }
 
     /// Returns the number of currently active Kitty Graphics placements (native + injected).
@@ -2167,9 +2771,11 @@ impl GhosttyEngine {
         }
     }
 
-    /// Releases excess capacity in reusable buffers, drops unused Kitty Graphics cache entries,
-    /// and releases lazy DEC 2026 capture state when not currently held.
+    /// Releases excess capacity in reusable buffers, compresses cold `libghostty-vt` scrollback
+    /// pages, drops unused Kitty Graphics cache entries, and releases lazy DEC 2026 capture state
+    /// when not currently held.
     pub fn shrink_to_fit(&mut self) {
+        let _ = self.compress(CompressionMode::Full);
         self.viewport.shrink_to_fit();
         self.grapheme_scratch.clear();
         self.grapheme_scratch.shrink_to_fit();
@@ -2730,6 +3336,7 @@ fn extract_cursor(snapshot: &render::Snapshot<'_>, term: &Terminal) -> ViewportC
                 visible: c.visible,
                 in_viewport: true,
                 blinking: c.blinking,
+                password_input: c.password_input,
                 style: from_vt_cursor_style(c.visual_style),
                 at_wide_tail: vp.at_wide_tail,
             },
@@ -2739,6 +3346,7 @@ fn extract_cursor(snapshot: &render::Snapshot<'_>, term: &Terminal) -> ViewportC
                 visible: c.visible,
                 in_viewport: false,
                 blinking: c.blinking,
+                password_input: c.password_input,
                 style: from_vt_cursor_style(c.visual_style),
                 at_wide_tail: false,
             },
@@ -2935,6 +3543,22 @@ fn from_vt_progress_state(state: VtProgressState) -> ProgressState {
         VtProgressState::Error => ProgressState::Error,
         VtProgressState::Indeterminate => ProgressState::Indeterminate,
         VtProgressState::Pause => ProgressState::Pause,
+    }
+}
+
+fn to_vt_format(format: FormatKind) -> fmt::Format {
+    match format {
+        FormatKind::Plain => fmt::Format::Plain,
+        FormatKind::Vt => fmt::Format::Vt,
+        FormatKind::Html => fmt::Format::Html,
+    }
+}
+
+fn from_vt_compression_result(res: VtCompressionResult) -> CompressionResult {
+    match res {
+        VtCompressionResult::Unsupported => CompressionResult::Unsupported,
+        VtCompressionResult::Pending => CompressionResult::Pending,
+        VtCompressionResult::Complete => CompressionResult::Complete,
     }
 }
 

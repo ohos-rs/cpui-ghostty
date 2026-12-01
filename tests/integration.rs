@@ -420,3 +420,203 @@ fn pty_roundtrip_with_coalesced_waker() {
     );
     assert!(wake_count.load(Ordering::Relaxed) >= 1, "PTY reader should wake CPUI via Waker");
 }
+
+#[test]
+fn dec_2026_timeout_dec_2031_theme_report_and_dec_2048_in_band_resize() {
+    use std::time::{Duration, Instant};
+
+    let mut target = Offscreen::new(640.0, 360.0, 1.0).unwrap();
+    let mut ctx = Context::new(Theme::dark());
+    let config = TerminalConfig::new()
+        .theme_preset(TerminalThemeName::Auto)
+        .cursor_blink(false)
+        .sync_output_timeout_ms(1_000);
+    let mut app = SingleTerminalApp::new(config);
+    let t0 = Instant::now();
+    ctx.input.time = Some(t0);
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut app);
+    }
+
+    // 1. DEC 2026 stalled hold automatically releases once sync_output_timeout_ms elapses.
+    app.terminal.feed(b"before-hold\r\n");
+    ctx.input.time = Some(t0 + Duration::from_millis(10));
+    ctx.frame(&mut target, &mut app);
+
+    app.terminal.feed(b"\x1b[?2026h\x1b[2J\x1b[Hstalled-frame");
+    assert!(app.terminal.engine().is_render_held());
+
+    // At +500 ms: still held (viewport remains frozen).
+    ctx.input.time = Some(t0 + Duration::from_millis(500));
+    ctx.frame(&mut target, &mut app);
+    assert!(app.terminal.engine().is_render_held());
+
+    // At +1600 ms (> 1000 ms after hold start at +500 ms): hold automatically releases!
+    ctx.input.time = Some(t0 + Duration::from_millis(1_600));
+    ctx.frame(&mut target, &mut app);
+    assert!(!app.terminal.engine().is_render_held());
+    assert!(app.terminal.engine().screen_text().contains("stalled-frame"));
+
+    // 2. DEC 2031 unsolicited dark/light color scheme report on theme polarity flip.
+    app.terminal.feed(b"\x1b[?2031h");
+    assert!(app.terminal.engine().is_color_scheme_reporting());
+    app.last_outbound.clear();
+    ctx.set_theme(Theme::light());
+    // Step through CPUI's smooth theme cross-fade until light polarity takes effect.
+    for step in 1..=15u64 {
+        ctx.input.time = Some(t0 + Duration::from_millis(1_600 + step * 25));
+        ctx.frame(&mut target, &mut app);
+    }
+    assert_eq!(
+        app.last_outbound, b"\x1b[?997;2n",
+        "switching dark->light with DEC 2031 enabled must emit light scheme report"
+    );
+
+    app.last_outbound.clear();
+    app.terminal.set_theme_preset(TerminalThemeName::TokyoNight, true);
+    ctx.input.time = Some(t0 + Duration::from_millis(2_100));
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(
+        app.last_outbound, b"\x1b[?997;1n",
+        "switching light->dark with DEC 2031 enabled must emit dark scheme report"
+    );
+
+    // 3. DEC 2048 in-band resize report emitted immediately when terminal bounds change.
+    app.terminal.feed(b"\x1b[?2048h");
+    assert!(app.terminal.engine().is_in_band_resize());
+    app.last_outbound.clear();
+    let mut larger = Offscreen::new(920.0, 520.0, 1.0).unwrap();
+    ctx.input.time = Some(t0 + Duration::from_millis(2_200));
+    ctx.frame(&mut larger, &mut app);
+    let report = String::from_utf8_lossy(&app.last_outbound);
+    assert!(
+        report.contains("\x1b[48;"),
+        "expected DEC 2048 in-band resize sequence (CSI 48;...t), got {report:?}"
+    );
+}
+
+#[test]
+fn selection_output_formatting_continuation_compression_and_progressive_snapshot() {
+    let config = TerminalConfig::new()
+        .initial_size(80, 20)
+        .scrollback_lines(2_000)
+        .semantic_prompt_line_selection(true);
+    let mut eng = GhosttyEngine::new(&config, TerminalTheme::default());
+    let mut events = Vec::new();
+
+    // Feed styled OSC 133 prompt + command + multi-line output.
+    eng.feed(
+        concat!(
+            "\x1b]133;A\x07$ \x1b]133;B\x07cargo test --all\r\n",
+            "\x1b]133;C\x07\x1b[32mPASS\x1b[0m unit::alpha\r\n",
+            "\x1b[32mPASS\x1b[0m unit::beta\r\n",
+            "\x1b]133;D;0\x07",
+            "\x1b]133;A\x07$ ",
+        )
+        .as_bytes(),
+        &mut events,
+    );
+    assert!(eng.sync_viewport());
+    assert!(eng.is_cursor_at_prompt(), "cursor inside OSC 133;A prompt should be detected");
+
+    // 1. Semantic-prompt-bounded line selection skips `$ ` when clicking on the command text.
+    eng.select_line_at(4, 0);
+    let line_sel = eng.selection_text().expect("line selection");
+    assert_eq!(line_sel.trim(), "cargo test --all");
+
+    // 2. Command output selection selects the entire OSC 133;C..D output block.
+    assert!(eng.select_output(2, 1));
+    let output_sel = eng.selection_text().expect("output selection");
+    assert!(output_sel.contains("unit::alpha") && output_sel.contains("unit::beta"));
+    assert!(!output_sel.contains("cargo test"));
+
+    // 3. Word drag selection across two words & rectangular selection.
+    eng.select_word_drag(0, 1, 13, 1);
+    let word_drag = eng.selection_text().expect("word drag selection");
+    assert!(word_drag.contains("PASS") && word_drag.contains("unit::alpha"));
+
+    eng.select_range(0, 1, 3, 2, true);
+    let rect_sel = eng.selection_text().expect("rectangular selection");
+    assert_eq!(rect_sel, "PASS\nPASS");
+
+    // 4. Formatter outputs Plain, VT (with SGR escapes), and HTML.
+    let vt_sel = eng.format_selection(FormatKind::Vt, true).expect("VT formatted selection");
+    assert!(vt_sel.contains("\x1b["), "VT format should preserve ANSI escapes: {vt_sel:?}");
+    let html_screen = eng.format_screen(FormatKind::Html, false);
+    assert!(
+        html_screen.contains('<') && html_screen.contains("unit::alpha"),
+        "HTML format should emit markup: {html_screen:?}"
+    );
+    let vt_screen = eng.format_screen(FormatKind::Vt, false);
+    assert!(vt_screen.contains("\x1b[") && vt_screen.contains("unit::beta"));
+
+    // 5. Mid-sequence continuation state tracking.
+    assert!(eng.is_vt_ground());
+    eng.feed(b"\x1b[38;2;12", &mut events);
+    assert!(!eng.is_vt_ground(), "incomplete CSI sequence should leave ground state");
+    assert!(!eng.continuation().is_empty(), "continuation bytes must capture unfinished sequence");
+    eng.feed(b";34;56m", &mut events);
+    assert!(eng.is_vt_ground(), "completed CSI sequence should return to ground");
+
+    // 6. Arbitrary DEC mode get/set + build info.
+    assert!(!eng.dec_mode(1004));
+    assert!(eng.set_dec_mode(1004, true));
+    assert!(eng.is_focus_reporting());
+    assert!(eng.set_dec_mode(2027, false));
+    assert!(!eng.is_grapheme_cluster_mode());
+    assert!(eng.set_dec_mode(2027, true));
+    assert!(eng.is_grapheme_cluster_mode());
+    let info = cpui_ghostty::vt_build_info();
+    assert!(!info.version.is_empty());
+
+    // 7. Native scrollback compression + progressive multi-page snapshot restore.
+    for i in 0..1_500 {
+        eng.feed(
+            format!("scrollback history line {i:04} with extra padding text\r\n").as_bytes(),
+            &mut events,
+        );
+    }
+    let comp_inc = eng.compress(CompressionMode::Incremental);
+    let comp_full = eng.compress(CompressionMode::Full);
+    assert!(matches!(
+        comp_inc,
+        CompressionResult::Complete | CompressionResult::Pending | CompressionResult::Unsupported
+    ));
+    assert!(matches!(comp_full, CompressionResult::Complete | CompressionResult::Unsupported));
+
+    let snap = eng.snapshot();
+    let mut restored = GhosttyEngine::new(&config, TerminalTheme::default());
+    let mut progress_calls = 0usize;
+    assert!(restored.restore_snapshot_with_progress(&snap, |_rows, _total| {
+        progress_calls += 1;
+    }));
+    assert!(progress_calls >= 1, "progressive snapshot restore should emit page progress");
+    assert!(restored.screen_text().contains("scrollback history line 1499"));
+}
+
+#[cfg(feature = "kitty-graphics")]
+#[test]
+fn kitty_graphics_storage_policy_and_animation_tick() {
+    let config = TerminalConfig::new()
+        .kitty_storage_limit_bytes(4 * 1024 * 1024)
+        .kitty_local_transfers(false, false);
+    let mut eng = GhosttyEngine::new(&config, TerminalTheme::default());
+    assert_eq!(eng.kitty_storage_limit(), 4 * 1024 * 1024);
+    assert!(!eng.has_native_kitty_graphics());
+    assert_eq!(eng.tick_kitty_animations(100), None);
+
+    // Upload a tiny 1x1 RGBA image via native Kitty Graphics APC sequence (`a=T,f=32,s=1,v=1`).
+    // Base64 of [255, 0, 0, 255] = "/wAA/w==".
+    let mut events = Vec::new();
+    eng.feed(b"\x1b_Ga=T,f=32,s=1,v=1,i=42;/wAA/w==\x1b\\", &mut events);
+    assert!(eng.has_native_kitty_graphics());
+    assert!(eng.sync_viewport());
+    assert_eq!(eng.viewport().images.len(), 1);
+    assert_eq!(eng.tick_kitty_animations(200), None);
+
+    // Setting storage limit to 0 disables Kitty Graphics storage and evicts stored images.
+    eng.set_kitty_storage_limit(0);
+    assert_eq!(eng.kitty_storage_limit(), 0);
+    assert!(eng.sync_viewport());
+    assert!(eng.viewport().images.is_empty());
+}

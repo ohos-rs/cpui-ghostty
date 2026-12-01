@@ -27,8 +27,8 @@ use cpui::{
 
 use crate::config::{CursorStyle, TerminalConfig, ThemeSource};
 use crate::engine::{
-    DetectedLink, GhosttyEngine, MemoryUsage, MouseButton, ProgressState, ScrollbarInfo,
-    TerminalEvent, ViewportBuffer,
+    CompressionMode, CompressionResult, DetectedLink, FormatKind, GhosttyEngine, MemoryUsage,
+    MouseButton, ProgressState, ScrollbarInfo, TerminalEvent, ViewportBuffer,
 };
 use crate::input::{LocalAction, TERMINAL_KEYS, pointer_vt_mods, translate_frame_input};
 use crate::render::{
@@ -56,6 +56,10 @@ pub struct TerminalResponse<'a> {
     pub cols: u16,
     /// Current terminal height in grid rows.
     pub rows: u16,
+    /// True when `libghostty-vt` marks the cursor as resting inside a password input field.
+    pub password_input: bool,
+    /// True when the cursor rests inside an OSC 133 semantic shell prompt.
+    pub at_prompt: bool,
     /// Latest window title change emitted this frame (OSC 0 / OSC 2), if any.
     pub title_changed: Option<&'a str>,
     /// Latest working directory change emitted this frame (OSC 7 / 9 / 1337), if any.
@@ -189,6 +193,16 @@ impl BlinkScheduler {
     }
 }
 
+/// Pointer drag selection granularity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DragMode {
+    #[default]
+    Char,
+    Rectangle,
+    Word,
+    Line,
+}
+
 /// First-class Ghostty terminal component for [`cpui`].
 pub struct Terminal {
     tag: u32,
@@ -220,6 +234,7 @@ pub struct Terminal {
     preedit_rev: u64,
     /// Pointer & selection tracking.
     drag_anchor: Option<(u16, u16)>,
+    drag_mode: DragMode,
     last_drag_cell: Option<(u16, u16)>,
     last_motion_cell: Option<(u16, u16)>,
     click_count: u8,
@@ -271,6 +286,7 @@ impl Terminal {
             preedit_cursor: None,
             preedit_rev: 0,
             drag_anchor: None,
+            drag_mode: DragMode::Char,
             last_drag_cell: None,
             last_motion_cell: None,
             click_count: 0,
@@ -404,19 +420,28 @@ impl Terminal {
         }
     }
 
-    /// Switches to a built-in theme preset immediately.
+    /// Switches to a built-in theme preset immediately (emitting a DEC 2031 color-scheme report if
+    /// dark/light polarity changed while mode 2031 is active).
     pub fn set_theme_preset(&mut self, preset: TerminalThemeName, dark: bool) {
         self.config.theme = ThemeSource::Preset(preset);
         self.theme_fingerprint = None;
-        self.engine.set_theme(TerminalTheme::from_name(preset, dark));
+        let start = self.pending_outbound.len();
+        self.engine.set_theme_with_report(
+            TerminalTheme::from_name(preset, dark),
+            &mut self.pending_outbound,
+        );
+        self.flush_pending_outbound_range(start);
         self.bump_config_rev();
     }
 
-    /// Switches to a custom [`TerminalTheme`] immediately.
+    /// Switches to a custom [`TerminalTheme`] immediately (emitting a DEC 2031 color-scheme report
+    /// if dark/light polarity changed while mode 2031 is active).
     pub fn set_custom_theme(&mut self, theme: TerminalTheme) {
         self.config.theme = ThemeSource::Custom(Box::new(theme.clone()));
         self.theme_fingerprint = None;
-        self.engine.set_theme(theme);
+        let start = self.pending_outbound.len();
+        self.engine.set_theme_with_report(theme, &mut self.pending_outbound);
+        self.flush_pending_outbound_range(start);
         self.bump_config_rev();
     }
 
@@ -490,6 +515,23 @@ impl Terminal {
         self.engine.jump_to_next_prompt()
     }
 
+    /// Selects a cell range between two 0-based viewport coordinates (optionally rectangular).
+    pub fn select_range(
+        &mut self,
+        start_col: u16,
+        start_row: u16,
+        end_col: u16,
+        end_row: u16,
+        rectangle: bool,
+    ) {
+        self.engine.select_range(start_col, start_row, end_col, end_row, rectangle);
+    }
+
+    /// Selects the OSC 133 command output block containing viewport cell `(col, row)`.
+    pub fn select_output(&mut self, col: u16, row: u16) -> bool {
+        self.engine.select_output(col, row)
+    }
+
     /// Selects all content across scrollback and the active screen.
     pub fn select_all(&mut self) {
         self.engine.select_all();
@@ -503,6 +545,54 @@ impl Terminal {
     /// Returns the plain text of the active selection, if any.
     pub fn selection_text(&self) -> Option<String> {
         self.engine.selection_text()
+    }
+
+    /// Formats the active selection as plain text, VT escape sequences, or HTML.
+    pub fn format_selection(&self, format: FormatKind, unwrap: bool) -> Option<String> {
+        self.engine.format_selection(format, unwrap)
+    }
+
+    /// Formats the terminal buffer as plain text, VT escape sequences, or HTML.
+    pub fn format_screen(&self, format: FormatKind, unwrap: bool) -> String {
+        self.engine.format_screen(format, unwrap)
+    }
+
+    /// Returns unfinished VT parser continuation bytes recorded by `libghostty-vt`.
+    pub fn continuation(&self) -> Vec<u8> {
+        self.engine.continuation()
+    }
+
+    /// Runs `libghostty-vt` scrollback page compression (`Incremental` or `Full`).
+    pub fn compress(&mut self, mode: CompressionMode) -> CompressionResult {
+        self.engine.compress(mode)
+    }
+
+    /// Forces an active DEC 2026 synchronized output hold to release immediately.
+    pub fn release_render_hold(&mut self) -> bool {
+        self.engine.release_render_hold()
+    }
+
+    /// Returns `true` when `libghostty-vt` classifies the cursor as inside a password input field.
+    #[inline]
+    pub fn is_password_input(&self) -> bool {
+        self.engine.is_password_input()
+    }
+
+    /// Returns `true` when the cursor sits inside an OSC 133 shell prompt region.
+    #[inline]
+    pub fn is_cursor_at_prompt(&self) -> bool {
+        self.engine.is_cursor_at_prompt()
+    }
+
+    /// Queries an arbitrary DEC private mode number (`CSI ? <mode> h/l`).
+    #[inline]
+    pub fn dec_mode(&self, mode: u16) -> bool {
+        self.engine.dec_mode(mode)
+    }
+
+    /// Sets or resets an arbitrary DEC private mode number (`CSI ? <mode> h/l`).
+    pub fn set_dec_mode(&mut self, mode: u16, value: bool) -> bool {
+        self.engine.set_dec_mode(mode, value)
     }
 
     /// Clears retained scrollback history.
@@ -523,6 +613,15 @@ impl Terminal {
     /// Restores terminal state from a binary snapshot.
     pub fn restore_snapshot(&mut self, bytes: &[u8]) -> bool {
         self.engine.restore_snapshot(bytes)
+    }
+
+    /// Restores terminal state progressively from a binary snapshot, reporting page progress.
+    pub fn restore_snapshot_with_progress(
+        &mut self,
+        bytes: &[u8],
+        on_progress: impl FnMut(u64, Option<u64>),
+    ) -> bool {
+        self.engine.restore_snapshot_with_progress(bytes, on_progress)
     }
 
     /// Returns current scrollbar geometry.
@@ -634,14 +733,27 @@ impl Terminal {
             }
         }
 
-        // 4. Sync viewport snapshot and IME preedit before declaring custom revision & IME caret.
+        // 4. Enforce DEC 2026 render-hold timeout, advance playing Kitty animations, and sync
+        // viewport snapshot before declaring custom revision & IME caret.
+        let hold_rem_ms = self.engine.update_render_hold_clock(now_ms);
+        #[cfg(feature = "kitty-graphics")]
+        let kitty_anim_rem_ms = if self.engine.has_native_kitty_graphics() {
+            self.engine.tick_kitty_animations(now_ms)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "kitty-graphics"))]
+        let kitty_anim_rem_ms: Option<u64> = None;
+
         let _ = self.engine.sync_viewport();
+
+        let allow_ime = !(self.config.protect_password_input && self.engine.is_password_input());
 
         // Mirror IME preedit before computing `ime_caret` and `paint_rev` so preedit-only frames
         // (which CPUI runs in a single pass) damage and paint immediately with zero extra latency.
         {
             let input = ui.input();
-            if self.was_focused {
+            if self.was_focused && allow_ime {
                 if self.preedit != input.preedit || self.preedit_cursor != input.preedit_cursor {
                     self.preedit.clear();
                     self.preedit.push_str(&input.preedit);
@@ -658,13 +770,17 @@ impl Terminal {
         // Update blink phase (zero allocations).
         self.update_blink_phase(now_ms);
 
-        let ime_caret = ime_caret_rect(
-            self.engine.viewport(),
-            self.config.padding,
-            self.metrics,
-            &self.preedit,
-            self.preedit_cursor.map(|(s, e)| s..e),
-        );
+        let ime_caret = if allow_ime {
+            ime_caret_rect(
+                self.engine.viewport(),
+                self.config.padding,
+                self.metrics,
+                &self.preedit,
+                self.preedit_cursor.map(|(s, e)| s..e),
+            )
+        } else {
+            None
+        };
 
         let paint_rev = self.paint_revision();
         let font_kind = self.config.font_kind;
@@ -680,19 +796,22 @@ impl Terminal {
                 Sizing::FILL,
                 CustomOptions::new().opaque().revision(paint_rev),
             );
-            ui.canvas(Sizing::FILL, Sizing::FILL)
-                .ime()
+            let mut canvas = ui
+                .canvas(Sizing::FILL, Sizing::FILL)
                 .keys(TERMINAL_KEYS)
                 .aria_role(Role::Terminal)
-                .aria_label(&self.config.aria_label)
-                .paint(|p| {
-                    if !metrics_measured {
-                        measured_cell_w = p.measure(Font::new(font_kind, font_size), "0");
-                    }
-                    if let Some(caret) = ime_caret {
-                        p.ime_caret(caret);
-                    }
-                })
+                .aria_label(&self.config.aria_label);
+            if allow_ime {
+                canvas = canvas.ime();
+            }
+            canvas.paint(|p| {
+                if !metrics_measured {
+                    measured_cell_w = p.measure(Font::new(font_kind, font_size), "0");
+                }
+                if let Some(caret) = ime_caret {
+                    p.ime_caret(caret);
+                }
+            })
         });
 
         // Update estimated cell width on frame 1 before `App::paint` provides full Metrics.
@@ -712,13 +831,16 @@ impl Terminal {
             ui.request_repaint();
         }
 
-        // 6. Auto-resize grid when widget bounds change.
+        // 6. Auto-resize grid when widget bounds change (and drain DEC 2048 in-band resize reports).
         let rect = response.rect();
         if rect.w > 1.0 && rect.h > 1.0 {
             let (target_cols, target_rows) = self.metrics.grid_size(rect, self.config.padding);
             let cell_w_px = (self.metrics.cell_width * self.metrics.scale).round().max(1.0) as u32;
             let cell_h_px = (self.metrics.line_height * self.metrics.scale).round().max(1.0) as u32;
             if self.engine.resize(target_cols, target_rows, cell_w_px, cell_h_px) {
+                let ev_start = self.frame_events.len();
+                self.engine.drain_events(&mut self.frame_events);
+                self.forward_frame_pty_replies(ev_start);
                 #[cfg(feature = "pty")]
                 if let Some(pty) = self.pty.as_mut() {
                     let grid_w_px =
@@ -743,7 +865,7 @@ impl Terminal {
 
         // 8. Handle keyboard, paste, IME commit, and file-drop input while focused.
         if focused {
-            self.handle_keyboard_and_ime(ui, now_ms);
+            self.handle_keyboard_and_ime(ui, now_ms, allow_ime);
         } else if !self.preedit.is_empty() {
             self.preedit.clear();
             self.preedit_cursor = None;
@@ -759,8 +881,15 @@ impl Terminal {
             ui.request_repaint();
         }
 
-        // 11. Schedule low-overhead blink wakeup ONLY when focused and blinking.
-        self.sync_blink_timer(ui, focused);
+        // Run bounded incremental scrollback page compression when unfocused with non-trivial
+        // history (O(1) no-op when compression activity is unchanged).
+        if self.config.auto_compress_scrollback && !focused && self.engine.scrollback_rows() >= 256
+        {
+            let _ = self.engine.compress_incremental_if_needed();
+        }
+
+        // 11. Schedule unified low-overhead wakeup for blink, DEC 2026 timeout, or Kitty animations.
+        self.sync_wake_timer(ui, focused, hold_rem_ms, kitty_anim_rem_ms);
 
         // 12. Apply clipboard writes from OSC 52 automatically through CPUI.
         let mut title_changed: Option<&str> = None;
@@ -796,6 +925,8 @@ impl Terminal {
         let alive = self.is_alive();
         let cols = self.engine.cols();
         let rows = self.engine.rows();
+        let password_input = self.engine.is_password_input();
+        let at_prompt = self.engine.is_cursor_at_prompt();
 
         TerminalResponse {
             response,
@@ -803,6 +934,8 @@ impl Terminal {
             alive,
             cols,
             rows,
+            password_input,
+            at_prompt,
             title_changed,
             pwd_changed,
             bell,
@@ -892,8 +1025,16 @@ impl Terminal {
                 let dark = ui.theme().is_dark();
                 let fp = (dark, Color::hex(0), Color::hex(0), Color::hex(0));
                 if self.theme_fingerprint != Some(fp) {
+                    let is_initial = self.theme_fingerprint.is_none();
                     self.theme_fingerprint = Some(fp);
-                    self.engine.set_theme(TerminalTheme::from_name(TerminalThemeName::Auto, dark));
+                    let theme = TerminalTheme::from_name(TerminalThemeName::Auto, dark);
+                    if is_initial {
+                        self.engine.set_theme(theme);
+                    } else {
+                        let start = self.pending_outbound.len();
+                        self.engine.set_theme_with_report(theme, &mut self.pending_outbound);
+                        self.flush_pending_outbound_range(start);
+                    }
                     self.bump_config_rev();
                 }
             }
@@ -901,8 +1042,16 @@ impl Terminal {
                 let t = ui.theme();
                 let fp = (t.is_dark(), t.surface, t.foreground, t.accent);
                 if self.theme_fingerprint != Some(fp) {
+                    let is_initial = self.theme_fingerprint.is_none();
                     self.theme_fingerprint = Some(fp);
-                    self.engine.set_theme(TerminalTheme::from_cpui_theme(&t));
+                    let theme = TerminalTheme::from_cpui_theme(&t);
+                    if is_initial {
+                        self.engine.set_theme(theme);
+                    } else {
+                        let start = self.pending_outbound.len();
+                        self.engine.set_theme_with_report(theme, &mut self.pending_outbound);
+                        self.flush_pending_outbound_range(start);
+                    }
                     self.bump_config_rev();
                 }
             }
@@ -910,16 +1059,27 @@ impl Terminal {
         }
     }
 
-    #[cfg(feature = "pty")]
     fn forward_frame_pty_replies(&mut self, ev_start: usize) {
         for ev in &self.frame_events[ev_start..] {
             if let TerminalEvent::PtyWrite(bytes) = ev {
                 self.outbound.extend_from_slice(bytes);
+                #[cfg(feature = "pty")]
                 if let Some(pty) = self.pty.as_ref() {
                     pty.write(bytes);
                 }
             }
         }
+    }
+
+    fn flush_pending_outbound_range(&self, start: usize) {
+        #[cfg(feature = "pty")]
+        if self.pending_outbound.len() > start
+            && let Some(pty) = self.pty.as_ref()
+        {
+            pty.write(&self.pending_outbound[start..]);
+        }
+        #[cfg(not(feature = "pty"))]
+        let _ = start;
     }
 
     fn flush_outbound_range(&self, start: usize) {
@@ -933,12 +1093,18 @@ impl Terminal {
         let _ = start;
     }
 
-    fn handle_keyboard_and_ime(&mut self, ui: &mut Ui<'_>, now_ms: u64) {
+    fn handle_keyboard_and_ime(&mut self, ui: &mut Ui<'_>, now_ms: u64, allow_ime: bool) {
         let input = ui.input();
-        if self.preedit != input.preedit || self.preedit_cursor != input.preedit_cursor {
+        if allow_ime {
+            if self.preedit != input.preedit || self.preedit_cursor != input.preedit_cursor {
+                self.preedit.clear();
+                self.preedit.push_str(&input.preedit);
+                self.preedit_cursor = input.preedit_cursor;
+                self.preedit_rev = self.preedit_rev.wrapping_add(1);
+            }
+        } else if !self.preedit.is_empty() {
             self.preedit.clear();
-            self.preedit.push_str(&input.preedit);
-            self.preedit_cursor = input.preedit_cursor;
+            self.preedit_cursor = None;
             self.preedit_rev = self.preedit_rev.wrapping_add(1);
         }
 
@@ -1205,15 +1371,20 @@ impl Terminal {
             match self.click_count {
                 2 => {
                     self.engine.select_word(c, r);
-                    self.drag_anchor = None;
+                    self.drag_anchor = Some((c, r));
+                    self.drag_mode = DragMode::Word;
+                    self.last_drag_cell = Some((c, r));
                 }
                 3 => {
-                    self.engine.select_line(r);
-                    self.drag_anchor = None;
+                    self.engine.select_line_at(c, r);
+                    self.drag_anchor = Some((c, r));
+                    self.drag_mode = DragMode::Line;
+                    self.last_drag_cell = Some((c, r));
                 }
                 _ => {
                     self.engine.clear_selection();
                     self.drag_anchor = Some((c, r));
+                    self.drag_mode = if command { DragMode::Rectangle } else { DragMode::Char };
                     self.last_drag_cell = Some((c, r));
                 }
             }
@@ -1222,10 +1393,16 @@ impl Terminal {
             ui.grab(response);
             if self.last_drag_cell != Some((c, r)) {
                 self.last_drag_cell = Some((c, r));
-                self.engine.select_range(ac, ar, c, r, false);
+                match self.drag_mode {
+                    DragMode::Char => self.engine.select_range(ac, ar, c, r, false),
+                    DragMode::Rectangle => self.engine.select_range(ac, ar, c, r, true),
+                    DragMode::Word => self.engine.select_word_drag(ac, ar, c, r),
+                    DragMode::Line => self.engine.select_line_range(ar, r),
+                }
             }
         } else if released || !down {
             self.drag_anchor = None;
+            self.drag_mode = DragMode::Char;
             self.last_drag_cell = None;
         }
 
@@ -1251,23 +1428,32 @@ impl Terminal {
         self.cursor_blink_on = (elapsed / interval).is_multiple_of(2);
     }
 
-    fn sync_blink_timer(&mut self, ui: &Ui<'_>, focused: bool) {
+    fn sync_wake_timer(
+        &mut self,
+        ui: &Ui<'_>,
+        focused: bool,
+        hold_rem_ms: Option<u64>,
+        kitty_anim_rem_ms: Option<u64>,
+    ) {
         let cursor = self.engine.viewport().cursor;
-        let should_blink = self.config.cursor_blink
+        let blink_ms = (self.config.cursor_blink
             && focused
             && cursor.visible
             && cursor.in_viewport
             && cursor.blinking
-            && self.preedit.is_empty();
+            && self.preedit.is_empty())
+        .then(|| self.config.cursor_blink_interval_ms.max(100));
 
-        if !should_blink {
+        let next_delay_ms = [blink_ms, hold_rem_ms, kitty_anim_rem_ms].into_iter().flatten().min();
+
+        let Some(delay_ms) = next_delay_ms else {
             if let Some(target) = self.blink_target.as_ref()
                 && target.active.swap(false, Ordering::AcqRel)
             {
                 target.deadline_ns.store(0, Ordering::Release);
             }
             return;
-        }
+        };
 
         let target = self.blink_target.get_or_insert_with(|| {
             let t = Arc::new(BlinkTarget {
@@ -1280,16 +1466,13 @@ impl Terminal {
         });
 
         let sched = BlinkScheduler::global();
-        let interval_ms = self.config.cursor_blink_interval_ms.max(100);
         let now_ns = sched.now_ns();
+        let next_ns = now_ns.saturating_add(delay_ms.saturating_mul(1_000_000));
         let cur_deadline = target.deadline_ns.load(Ordering::Acquire);
-        if cur_deadline == 0 || cur_deadline <= now_ns {
-            let next_ns = now_ns.saturating_add(interval_ms.saturating_mul(1_000_000));
+        if cur_deadline == 0 || cur_deadline <= now_ns || next_ns + 5_000_000 < cur_deadline {
             target.deadline_ns.store(next_ns, Ordering::Release);
-            let was_active = target.active.swap(true, Ordering::AcqRel);
-            if !was_active {
-                BlinkScheduler::wake_loop();
-            }
+            target.active.store(true, Ordering::Release);
+            BlinkScheduler::wake_loop();
         }
     }
 }

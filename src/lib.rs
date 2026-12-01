@@ -70,9 +70,10 @@ use std::path::PathBuf;
 
 pub use config::{CursorStyle, OptionAsAlt, TerminalConfig, ThemeSource};
 pub use engine::{
-    BgSpan, CachedRow, CellAttrs, CellRun, DetectedLink, DetectedLinkKind, GhosttyEngine,
-    HighlightSpan, ImageLayerKind, MemoryUsage, MouseButton, ProgressState, ScrollbarInfo,
-    SemanticPromptKind, StyleFlags, TerminalEvent, UnderlineKind, ViewportBuffer, ViewportCursor,
+    BgSpan, CachedRow, CellAttrs, CellRun, CompressionMode, CompressionResult, DetectedLink,
+    DetectedLinkKind, FormatKind, GhosttyEngine, HighlightSpan, ImageLayerKind, MemoryUsage,
+    MouseButton, ProgressState, ScrollbarInfo, SemanticPromptKind, StyleFlags, TerminalEvent,
+    UnderlineKind, ViewportBuffer, ViewportCursor,
 };
 #[cfg(feature = "kitty-graphics")]
 pub use engine::{ImagePlacement, ImageTexture};
@@ -89,10 +90,47 @@ pub use theme::{
 };
 pub use widget::{Terminal, TerminalResponse};
 
+/// Compile-time and runtime capability metadata reported by the linked `libghostty-vt` binary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VtBuildInfo {
+    /// Linked `libghostty-vt` version string.
+    pub version: &'static str,
+    /// Pinned upstream Ghostty version from `ghostty-vt`.
+    pub pinned_version: &'static str,
+    /// Whether SIMD fast paths are compiled into `libghostty-vt`.
+    pub supports_simd: bool,
+    /// Whether Kitty Graphics Protocol support is compiled into `libghostty-vt`.
+    pub supports_kitty_graphics: bool,
+    /// Whether tmux control mode support is compiled into `libghostty-vt`.
+    pub supports_tmux_control_mode: bool,
+}
+
 /// Returns the linked `libghostty-vt` version string.
 pub fn vt_version() -> &'static str {
     ghostty_vt::build_info::version_string()
         .unwrap_or_else(|_| ghostty_vt::build_info::pinned_version())
+}
+
+/// Returns build capabilities of the linked `libghostty-vt` library.
+pub fn vt_build_info() -> VtBuildInfo {
+    VtBuildInfo {
+        version: vt_version(),
+        pinned_version: ghostty_vt::build_info::pinned_version(),
+        supports_simd: ghostty_vt::build_info::supports_simd().unwrap_or(false),
+        supports_kitty_graphics: ghostty_vt::build_info::supports_kitty_graphics().unwrap_or(false),
+        supports_tmux_control_mode: ghostty_vt::build_info::supports_tmux_control_mode()
+            .unwrap_or(false),
+    }
+}
+
+/// Routes `libghostty-vt` internal diagnostic logs to `stderr`.
+pub fn enable_vt_stderr_logging() {
+    let _ = ghostty_vt::log::set_logger(Some(Box::new(ghostty_vt::log::LogStderr)));
+}
+
+/// Silences `libghostty-vt` internal diagnostic logs.
+pub fn disable_vt_logging() {
+    let _ = ghostty_vt::log::set_logger(None);
 }
 
 /// Returns `true` when `text` is safe to paste without injecting newlines or breaking out of
@@ -116,10 +154,11 @@ pub fn shell_integration_dir() -> Option<PathBuf> {
 /// Convenient glob import for everyday `cpui-ghostty` usage.
 pub mod prelude {
     pub use crate::{
-        CellMetrics, CursorStyle, DetectedLink, DetectedLinkKind, GhosttyEngine, ImageLayerKind,
-        MemoryUsage, MouseButton, OptionAsAlt, ProgressState, Rgb, ScrollbarInfo,
-        SemanticPromptKind, Terminal, TerminalConfig, TerminalEvent, TerminalResponse,
-        TerminalTheme, TerminalThemeName, ThemeSource, UnderlineKind,
+        CellMetrics, CompressionMode, CompressionResult, CursorStyle, DetectedLink,
+        DetectedLinkKind, FormatKind, GhosttyEngine, ImageLayerKind, MemoryUsage, MouseButton,
+        OptionAsAlt, ProgressState, Rgb, ScrollbarInfo, SemanticPromptKind, Terminal,
+        TerminalConfig, TerminalEvent, TerminalResponse, TerminalTheme, TerminalThemeName,
+        ThemeSource, UnderlineKind, VtBuildInfo,
     };
     #[cfg(feature = "pty")]
     pub use crate::{PtyConfig, PtySession};
