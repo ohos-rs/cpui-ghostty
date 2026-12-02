@@ -20,7 +20,7 @@ Combines **Ghostty's native `libghostty-vt` parser/state engine** (as used in `n
   - Full `libghostty-vt` emulation: TrueColor, 256-color palette, SGR bold/italic/faint/inverse/invisible/strikethrough/overline, all 5 underline styles (single, double, curly, dotted, dashed), DEC 2026 synchronized output hold with automatic 1s timeout protection, DEC 2031 active dark/light color-scheme change reporting, DEC 2048 in-band resize reporting, DEC 2027 grapheme-cluster mode, alternate screen, bracketed paste, focus reporting (DEC 1004), Kitty keyboard protocol + xterm fallback, SGR/X10/UTF-8/URXVT/SGR-Pixels mouse encoding, and Kitty Graphics static + animated (`tick_kitty_animations`) images.
   - Winc-grade pixel-exact geometric rendering for Unicode Block Elements (`U+2580..=259F`) and Powerline separators (`U+E0B0..=E0BF`), plus WCAG 2.1 minimum contrast enforcement that leaves graphic shapes unadjusted.
   - Native CPUI focus, Tab capture (keeps focus inside the terminal for shell completion), OS IME composition with inline preedit, exact cursor candidate positioning, and automatic password-input IME suppression (`cursor.password_input`), AccessKit `Role::Terminal`, word-drag (`select_word_between`), OSC 133 prompt-bounded line selection & command-output selection (`select_output`), rectangular block selection, Plain/VT/HTML formatting (`format_screen`/`format_selection`), VT parser `continuation()`, OSC 52 clipboard write/read, OSC 8 + auto URL/`path:line[:col]` link detection, OSC 133 semantic prompt navigation, full-text scrollback search, progressive CRC binary snapshot/restore, and drag-and-drop shell-quoted file paths.
-  - Built-in theme presets (`TokyoNight`, `CatppuccinMocha`, `CatppuccinLatte`, `OneDark`, `Dracula`, `SolarizedDark`, `SolarizedLight`, `Auto`) plus `ThemeSource::FollowCpui` and custom themes.
+  - 14 built-in theme presets (`Auto`, `GhosttyDark`, `GhosttyLight`, `TokyoNight`, `TokyoNightDay`, `CatppuccinMocha`, `CatppuccinLatte`, `OneDark`, `Dracula`, `Nord`, `SolarizedDark`, `SolarizedLight`, `GruvboxDark`, `GruvboxLight`), `ThemeSource::FollowCpui`, `ThemeSource::Adaptive { light, dark }`, custom themes with `selection_fg` & `cursor_text` rendering, and native Ghostty `key = value` theme/config file loading (`TerminalConfig::load_ghostty_default()`, `from_ghostty_str()`, `from_ghostty_file()`, `TerminalTheme::from_ghostty_str()`, `Terminal::apply_ghostty_config_str()`).
 
 ## Quick Start
 
@@ -59,6 +59,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+### Loading Native Ghostty Config & Themes
+
+Load `~/.config/ghostty/config` (and macOS `~/Library/Application Support/com.mitchellh.ghostty/config`), Ghostty `themes/*` files, `config-file` includes, and `theme = dark:...,light:...` adaptive dark/light schemes directly:
+
+```rust
+// Automatically discover and load the user's Ghostty config (falls back to defaults):
+let config = TerminalConfig::load_ghostty_default();
+
+// Or parse an inline Ghostty config string / hot-reload an active terminal:
+let config = TerminalConfig::from_ghostty_str(
+    "theme = dark:Tokyo Night,light:Tokyo Night Day\nfont-size = 14\ncursor-style = bar\n",
+);
+```
+
 ### Multi-Pane / Split Terminals
 
 Give each `Terminal` a distinct `with_tag(u32)` and dispatch in `App::paint` with `paint_if`:
@@ -83,6 +97,7 @@ cargo run --example split_terminals
 | --- | --- | --- |
 | `pty` | Yes | Local pseudo-terminal spawning via `portable-pty` with bounded backpressure queue and coalesced `cpui::Waker`. |
 | `kitty-graphics` | Yes | Inline Kitty Graphics Protocol (`APC G`) with PNG/RGB/RGBA decoding and bounded LRU texture cache across all 3 z-layers. |
+| `serde` | No | Optional `serde::Serialize` / `serde::Deserialize` derives on `TerminalConfig`, `TerminalTheme`, `ThemeSource`, `TerminalThemeName`, `Rgb`, `CursorStyle`, and `OptionAsAlt`. |
 
 Build headless / remote-only (SSH, WebSocket, embedded log viewer) with minimal dependencies:
 

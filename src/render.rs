@@ -372,6 +372,7 @@ pub fn paint_terminal(
 
     // 5. Styled text runs and decorations.
     let base_font = Font::new(config.font_kind, config.font_size);
+    let sel_fg = overlay.theme.selection_fg.map(Rgb::to_color);
     for row_idx in 0..row_count {
         let row_y = grid.y + row_idx as f32 * lh;
         if row_y >= grid.bottom() {
@@ -385,7 +386,7 @@ pub fn paint_terminal(
         for run in &row.runs {
             draw_run(
                 frame, config, vp, row, run, base_font, metrics, grid, row_y, baseline, default_fg,
-                default_bg, scratch,
+                default_bg, sel_fg, scratch,
             );
         }
     }
@@ -435,6 +436,7 @@ pub fn paint_terminal(
         } else if cursor.visible {
             let span_cols = cursor_cell_span(vp, cursor.row, cursor_col);
             let cursor_rect = Rect::new(cursor_x, row_y, f32::from(span_cols) * cell_w, lh);
+            let block_ink = overlay.theme.cursor_text.map(Rgb::to_color).unwrap_or(default_bg);
             draw_cursor(
                 frame,
                 config,
@@ -448,7 +450,7 @@ pub fn paint_terminal(
                 overlay.focused,
                 !config.cursor_blink || !cursor.blinking || overlay.cursor_blink_on,
                 cursor_color,
-                default_bg,
+                block_ink,
                 grid,
             );
         }
@@ -490,6 +492,7 @@ fn draw_run(
     baseline: f32,
     default_fg: Color,
     default_bg: Color,
+    sel_fg: Option<Color>,
     scratch: &mut PaintScratch,
 ) {
     let attrs = run.attrs;
@@ -514,30 +517,99 @@ fn draw_run(
     let cell_w = metrics.cell_width;
     let lh = metrics.line_height;
     let start_x = grid.x + f32::from(run.col) * cell_w;
+    let sel_override = sel_fg.zip(row.selection);
 
     if !flags.invisible() {
         let text = row.run_text(run);
         if run.ascii_narrow {
-            draw_ascii_run(
-                frame,
-                font,
-                (start_x, baseline),
-                cell_w,
-                text,
-                fg,
-                config.ligatures && run.has_ligature_chars,
-                grid,
-                scratch,
-            );
+            let try_ligs = config.ligatures && run.has_ligature_chars;
+            if let Some((s_fg, (s0, s1))) = sel_override
+                && !text.is_empty()
+            {
+                let run_start = usize::from(run.col);
+                let run_len = text.len();
+                let run_end = run_start + run_len;
+                let sel_start = usize::from(s0);
+                let sel_end_excl = usize::from(s1).saturating_add(1);
+                if run_start < sel_end_excl && run_end > sel_start {
+                    let lo = sel_start.saturating_sub(run_start).min(run_len);
+                    let hi = sel_end_excl.saturating_sub(run_start).min(run_len);
+                    if lo > 0 {
+                        draw_ascii_run(
+                            frame,
+                            font,
+                            (start_x, baseline),
+                            cell_w,
+                            &text[..lo],
+                            fg,
+                            try_ligs,
+                            grid,
+                            scratch,
+                        );
+                    }
+                    if hi > lo {
+                        draw_ascii_run(
+                            frame,
+                            font,
+                            (start_x + lo as f32 * cell_w, baseline),
+                            cell_w,
+                            &text[lo..hi],
+                            s_fg,
+                            try_ligs,
+                            grid,
+                            scratch,
+                        );
+                    }
+                    if hi < run_len {
+                        draw_ascii_run(
+                            frame,
+                            font,
+                            (start_x + hi as f32 * cell_w, baseline),
+                            cell_w,
+                            &text[hi..],
+                            fg,
+                            try_ligs,
+                            grid,
+                            scratch,
+                        );
+                    }
+                } else {
+                    draw_ascii_run(
+                        frame,
+                        font,
+                        (start_x, baseline),
+                        cell_w,
+                        text,
+                        fg,
+                        try_ligs,
+                        grid,
+                        scratch,
+                    );
+                }
+            } else {
+                draw_ascii_run(
+                    frame,
+                    font,
+                    (start_x, baseline),
+                    cell_w,
+                    text,
+                    fg,
+                    try_ligs,
+                    grid,
+                    scratch,
+                );
+            }
         } else {
             draw_unicode_run(
                 frame,
                 font,
                 metrics,
                 (start_x, row_y, baseline),
+                run.col,
                 text,
                 fg,
                 shape_fg,
+                sel_override,
                 grid,
             );
         }
@@ -694,9 +766,11 @@ fn draw_unicode_run(
     font: Font,
     metrics: CellMetrics,
     (start_x, row_y, baseline): (f32, f32, f32),
+    run_col: u16,
     text: &str,
     fg: Color,
     shape_fg: Color,
+    sel_override: Option<(Color, (u16, u16))>,
     clip: Rect,
 ) {
     let cell_w = metrics.cell_width;
@@ -721,7 +795,12 @@ fn draw_unicode_run(
 
         let x = start_x + col as f32 * cell_w;
         let cell_rect = Rect::new(x, row_y, cluster_cols as f32 * cell_w, lh);
-        let ink = if is_graphic_shape(first) { shape_fg } else { fg };
+        let abs_col = run_col.saturating_add(col as u16);
+        let cell_fg = match sel_override {
+            Some((s_fg, (s0, s1))) if abs_col >= s0 && abs_col <= s1 => s_fg,
+            _ => fg,
+        };
+        let ink = if is_graphic_shape(first) { shape_fg } else { cell_fg };
 
         if cluster_bytes == first.len_utf8() {
             if first != ' '

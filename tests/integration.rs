@@ -620,3 +620,208 @@ fn kitty_graphics_storage_policy_and_animation_tick() {
     assert!(eng.sync_viewport());
     assert!(eng.viewport().images.is_empty());
 }
+
+#[test]
+fn ghostty_config_parsing_file_includes_adaptive_theme_and_hot_reload() {
+    use std::time::{Duration, Instant};
+
+    // 1. Parse full Ghostty config syntax including adaptive dark/light theme + inline overrides.
+    let cfg = TerminalConfig::from_ghostty_str(
+        r#"
+        # Adaptive dark/light Ghostty theme with inline overrides
+        theme = dark:Tokyo Night,light:Tokyo Night Day
+        cursor-text = #00ffff
+        selection-foreground = #00ff00
+        palette = 2=#112233
+        font-size = 15.5
+        adjust-cell-height = 15%
+        window-padding-x = 12, 8
+        cursor-style = bar
+        cursor-style-blink = false
+        minimum-contrast = 4.5
+        bold-is-bright = false
+        font-feature = -liga
+        macos-option-as-alt = left
+        scrollback-limit = 1536000
+        clipboard-write = deny
+        clipboard-read = allow
+        title-report = true
+        enquiry-response = ghostty-cpui
+        image-storage-limit = 8388608
+        scroll-to-bottom = no-keystroke
+        mouse-scroll-multiplier = 2.0
+        "#,
+    );
+
+    assert!((cfg.font_size - 15.5).abs() < 1e-4);
+    assert!((cfg.line_height - 1.15).abs() < 1e-4);
+    assert!((cfg.padding - 12.0).abs() < 1e-4);
+    assert_eq!(cfg.cursor_style, CursorStyle::Bar);
+    assert!(!cfg.cursor_blink);
+    assert!((cfg.minimum_contrast - 4.5).abs() < 1e-4);
+    assert!(!cfg.bold_is_bright);
+    assert!(!cfg.ligatures);
+    assert_eq!(cfg.option_as_alt, OptionAsAlt::Left);
+    assert_eq!(cfg.scrollback_max_bytes, Some(1_536_000));
+    assert_eq!(cfg.scrollback_lines, 1_000);
+    assert!(!cfg.clipboard_write_allowed);
+    assert!(cfg.clipboard_read_allowed);
+    assert!(cfg.title_report);
+    assert_eq!(cfg.enquiry_response.as_deref(), Some(b"ghostty-cpui".as_slice()));
+    assert_eq!(cfg.kitty_storage_limit_bytes, 8_388_608);
+    assert!(!cfg.scroll_to_bottom_on_input);
+    assert!((cfg.scroll_lines_per_notch - 6.0).abs() < 1e-4);
+
+    match &cfg.theme {
+        ThemeSource::Adaptive { light, dark } => {
+            assert_eq!(dark.background, Rgb(0x1a, 0x1b, 0x26));
+            assert_eq!(light.background, Rgb(0xe1, 0xe2, 0xe7));
+            assert_eq!(dark.cursor_text, Some(Rgb(0x00, 0xff, 0xff)));
+            assert_eq!(light.cursor_text, Some(Rgb(0x00, 0xff, 0xff)));
+            assert_eq!(dark.selection_fg, Some(Rgb(0x00, 0xff, 0x00)));
+            assert_eq!(light.palette[2], Rgb(0x11, 0x22, 0x33));
+        }
+        other => panic!("expected ThemeSource::Adaptive, got {other:?}"),
+    }
+
+    // 2. Load from disk with `config-file` includes (optional missing file + local custom theme).
+    let tmp = std::env::temp_dir().join(format!(
+        "cpui-ghostty-cfg-test-{}-{}",
+        std::process::id(),
+        Instant::now().elapsed().as_nanos()
+    ));
+    let themes_dir = tmp.join("themes");
+    std::fs::create_dir_all(&themes_dir).unwrap();
+    std::fs::write(
+        themes_dir.join("MyCustom"),
+        "background = #101820\nforeground = #f2aa4c\ncursor-text = #101820\n",
+    )
+    .unwrap();
+    std::fs::write(tmp.join("extra.conf"), "font-size = 17\n").unwrap();
+    let main_cfg = tmp.join("config");
+    std::fs::write(
+        &main_cfg,
+        "theme = MyCustom\nconfig-file = ?does-not-exist.conf\nconfig-file = extra.conf\n",
+    )
+    .unwrap();
+
+    let from_file = TerminalConfig::from_ghostty_file(&main_cfg).unwrap();
+    assert!((from_file.font_size - 17.0).abs() < 1e-4);
+    match &from_file.theme {
+        ThemeSource::Custom(theme) => {
+            assert_eq!(theme.background, Rgb(0x10, 0x18, 0x20));
+            assert_eq!(theme.foreground, Rgb(0xf2, 0xaa, 0x4c));
+            assert_eq!(theme.cursor_text, Some(Rgb(0x10, 0x18, 0x20)));
+        }
+        other => panic!("expected ThemeSource::Custom loaded from themes/MyCustom, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // 3. Adaptive theme switches automatically with CPUI Theme polarity + emits DEC 2031,
+    //    and `Terminal::apply_ghostty_config_str` hot-reloads settings live.
+    let mut target = Offscreen::new(640.0, 360.0, 1.0).unwrap();
+    let mut ctx = Context::new(Theme::dark());
+    let mut app = SingleTerminalApp::new(cfg);
+    let t0 = Instant::now();
+    ctx.input.time = Some(t0);
+    for i in 0..3u64 {
+        ctx.input.time = Some(t0 + Duration::from_millis(i * 16));
+        ctx.frame(&mut target, &mut app);
+    }
+    assert_eq!(app.terminal.theme().background, Rgb(0x1a, 0x1b, 0x26));
+
+    app.terminal.feed(b"\x1b[?2031h");
+    app.last_outbound.clear();
+    ctx.set_theme(Theme::light());
+    for step in 1..=15u64 {
+        ctx.input.time = Some(t0 + Duration::from_millis(50 + step * 25));
+        ctx.frame(&mut target, &mut app);
+    }
+    assert_eq!(app.terminal.theme().background, Rgb(0xe1, 0xe2, 0xe7));
+    assert_eq!(app.last_outbound, b"\x1b[?997;2n");
+
+    // Hot-reload via Ghostty config string: switch to Dracula (dark), font-size 13, block cursor.
+    app.last_outbound.clear();
+    app.terminal.apply_ghostty_config_str(
+        "theme = Dracula\nfont-size = 13\ncursor-style = block\nmacos-option-as-alt = right\n",
+    );
+    ctx.input.time = Some(t0 + Duration::from_millis(600));
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(app.terminal.theme().background, Rgb(0x28, 0x2a, 0x36));
+    assert!((app.terminal.config().font_size - 13.0).abs() < 1e-4);
+    assert_eq!(app.terminal.config().cursor_style, CursorStyle::Block);
+    assert_eq!(app.terminal.config().option_as_alt, OptionAsAlt::Right);
+    assert_eq!(app.last_outbound, b"\x1b[?997;1n");
+}
+
+#[test]
+fn offscreen_renders_selection_fg_and_cursor_text() {
+    let base_theme = TerminalTheme::from_name(TerminalThemeName::TokyoNight, true)
+        .with_background(Rgb(0x10, 0x10, 0x18))
+        .with_foreground(Rgb(0xe8, 0xe8, 0xe8))
+        .with_cursor(Rgb(0x20, 0x20, 0x20))
+        .with_cursor_text(None)
+        .with_selection_bg(Rgb(0x22, 0x22, 0x44))
+        .with_selection_fg(None);
+
+    let config = TerminalConfig::new()
+        .custom_theme(base_theme.clone())
+        .font_size(16.0)
+        .cursor_style(CursorStyle::Block)
+        .cursor_blink(false)
+        .minimum_contrast(1.0);
+
+    let mut target = Offscreen::new(480.0, 200.0, 1.0).unwrap();
+    let mut ctx = Context::new(Theme::dark());
+    let mut app = SingleTerminalApp::new(config);
+
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut app);
+    }
+    focus_terminal(&mut ctx, &mut target, &mut app);
+
+    // Write ASCII + wide CJK text, then place the focused block cursor directly on `M`.
+    app.terminal.feed("MMMMMM 中文字体\x1b[1;1H".as_bytes());
+    app.terminal.engine_mut().select_range(2, 0, 12, 0, false);
+    ctx.frame(&mut target, &mut app);
+    let baseline = target.snapshot().pixels.clone();
+
+    // Enable bright green `selection_fg` and verify pixels change where text is selected.
+    app.terminal
+        .set_custom_theme(base_theme.clone().with_selection_fg(Some(Rgb(0x00, 0xff, 0x00))));
+    ctx.frame(&mut target, &mut app);
+    let with_sel_fg = target.snapshot().pixels.clone();
+    let sel_diff = baseline.iter().zip(&with_sel_fg).filter(|(a, b)| a != b).count();
+    assert!(
+        sel_diff > 20,
+        "enabling TerminalTheme::selection_fg must visibly recolor selected glyph pixels (diff={sel_diff})"
+    );
+
+    // Enable bright cyan `cursor_text` and verify pixels inside the focused block cursor change.
+    app.terminal.set_custom_theme(
+        base_theme
+            .with_selection_fg(Some(Rgb(0x00, 0xff, 0x00)))
+            .with_cursor_text(Some(Rgb(0x00, 0xff, 0xff))),
+    );
+    ctx.frame(&mut target, &mut app);
+    let with_cursor_text = target.snapshot().pixels.clone();
+    let cursor_diff = with_sel_fg.iter().zip(&with_cursor_text).filter(|(a, b)| a != b).count();
+    assert!(
+        cursor_diff > 5,
+        "enabling TerminalTheme::cursor_text must visibly recolor the glyph under the block cursor (diff={cursor_diff})"
+    );
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn serde_traits_compile_for_config_and_theme() {
+    fn assert_serde<T: serde::Serialize + serde::de::DeserializeOwned>() {}
+
+    assert_serde::<Rgb>();
+    assert_serde::<TerminalThemeName>();
+    assert_serde::<TerminalTheme>();
+    assert_serde::<CursorStyle>();
+    assert_serde::<OptionAsAlt>();
+    assert_serde::<ThemeSource>();
+    assert_serde::<TerminalConfig>();
+}

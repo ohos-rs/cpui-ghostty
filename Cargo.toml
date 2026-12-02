@@ -16,12 +16,15 @@ default = ["pty", "kitty-graphics"]
 pty = ["dep:portable-pty"]
 # Kitty Graphics Protocol inline image decoding (RGBA/RGB/Gray/PNG) rendered on CPU.
 kitty-graphics = ["ghostty-vt/kitty-graphics", "ghostty-vt/png"]
+# Optional Serde Serialize/Deserialize support for TerminalConfig and TerminalTheme.
+serde = ["dep:serde"]
 
 [package.metadata.docs.rs]
 all-features = true
 
 [dependencies]
 cpui = "0.1.2"
+serde = { version = "1", features = ["derive"], optional = true }
 unicode-width = "0.2"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

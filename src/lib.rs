@@ -68,7 +68,9 @@ mod widget;
 
 use std::path::PathBuf;
 
-pub use config::{CursorStyle, OptionAsAlt, TerminalConfig, ThemeSource};
+pub use config::{
+    CursorStyle, OptionAsAlt, TerminalConfig, ThemeSource, ghostty_config_paths, ghostty_theme_dirs,
+};
 pub use engine::{
     BgSpan, CachedRow, CellAttrs, CellRun, CompressionMode, CompressionResult, DetectedLink,
     DetectedLinkKind, FormatKind, GhosttyEngine, HighlightSpan, ImageLayerKind, MemoryUsage,

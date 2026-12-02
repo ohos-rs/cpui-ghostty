@@ -1,9 +1,16 @@
-//! Terminal color palettes, built-in presets, and WCAG 2.1 minimum-contrast adjustment.
+//! Terminal color palettes, built-in presets, Ghostty theme file parsing, and WCAG 2.1
+//! minimum-contrast adjustment.
+
+use std::path::Path;
 
 use cpui::Color;
 
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
+
 /// An 8-bit sRGB color triple `(r, g, b)`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Rgb(pub u8, pub u8, pub u8);
 
 impl Rgb {
@@ -47,28 +54,15 @@ impl Rgb {
         luma < 128
     }
 
-    /// Parses `#rgb`, `#rrggbb`, X11 `rgb:r/g/b`, or common named CSS/X11 colors.
+    /// Parses `#rgb`, `#rrggbb`, bare 6-digit hex (`rrggbb`, as used in Ghostty themes), X11
+    /// `rgb:r/g/b`, or common named CSS/X11 colors.
     pub fn parse(input: &str) -> Option<Self> {
         let s = input.trim();
         if s.is_empty() {
             return None;
         }
         if let Some(hex) = s.strip_prefix('#') {
-            return match hex.len() {
-                3 => {
-                    let r = u8::from_str_radix(&hex[0..1], 16).ok()?;
-                    let g = u8::from_str_radix(&hex[1..2], 16).ok()?;
-                    let b = u8::from_str_radix(&hex[2..3], 16).ok()?;
-                    Some(Self(r * 17, g * 17, b * 17))
-                }
-                6 => {
-                    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-                    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-                    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-                    Some(Self(r, g, b))
-                }
-                _ => None,
-            };
+            return parse_hex_digits(hex);
         }
         if let Some(rest) = s.strip_prefix("rgb:") {
             let mut parts = rest.split('/');
@@ -80,11 +74,35 @@ impl Rgb {
             }
             return Some(Self(r, g, b));
         }
+        if let Some(named) = parse_named_color(s) {
+            return Some(named);
+        }
+        if s.len() == 6 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return parse_hex_digits(s);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if let Ok(vt) = ghostty_vt::style::RgbColor::parse(s) {
             return Some(Self(vt.r, vt.g, vt.b));
         }
-        parse_named_color(s)
+        None
+    }
+}
+
+fn parse_hex_digits(hex: &str) -> Option<Rgb> {
+    match hex.len() {
+        3 => {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()?;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()?;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()?;
+            Some(Rgb(r * 17, g * 17, b * 17))
+        }
+        6 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            Some(Rgb(r, g, b))
+        }
+        _ => None,
     }
 }
 
@@ -140,6 +158,7 @@ fn parse_named_color(name: &str) -> Option<Rgb> {
 
 /// Built-in terminal color theme presets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum TerminalThemeName {
     /// Follow the host CPUI theme's light/dark appearance (`GhosttyDark` / `GhosttyLight`).
     #[default]
@@ -150,18 +169,81 @@ pub enum TerminalThemeName {
     GhosttyLight,
     /// Tokyo Night dark palette.
     TokyoNight,
+    /// Tokyo Night Day light palette.
+    TokyoNightDay,
     /// Catppuccin Mocha dark palette.
     CatppuccinMocha,
+    /// Catppuccin Latte light palette.
+    CatppuccinLatte,
+    /// Atom One Dark palette.
+    OneDark,
+    /// Dracula dark palette.
+    Dracula,
+    /// Arctic Nord dark palette.
+    Nord,
     /// Solarized Dark precision palette.
     SolarizedDark,
     /// Solarized Light precision palette.
     SolarizedLight,
     /// Gruvbox Dark warm retro palette.
     GruvboxDark,
+    /// Gruvbox Light warm retro palette.
+    GruvboxLight,
+}
+
+impl TerminalThemeName {
+    /// Returns every concrete and automatic built-in preset.
+    pub const fn all() -> &'static [Self] {
+        &[
+            Self::Auto,
+            Self::GhosttyDark,
+            Self::GhosttyLight,
+            Self::TokyoNight,
+            Self::TokyoNightDay,
+            Self::CatppuccinMocha,
+            Self::CatppuccinLatte,
+            Self::OneDark,
+            Self::Dracula,
+            Self::Nord,
+            Self::SolarizedDark,
+            Self::SolarizedLight,
+            Self::GruvboxDark,
+            Self::GruvboxLight,
+        ]
+    }
+
+    /// Parses a preset name case-insensitively, ignoring spaces, hyphens, and underscores (for
+    /// example `"Tokyo Night"`, `"catppuccin-latte"`, `"One Dark"`, or `"gruvbox_dark"`).
+    pub fn parse(name: &str) -> Option<Self> {
+        let norm: String = name
+            .chars()
+            .filter(|c| !matches!(c, ' ' | '-' | '_' | '\t'))
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        match norm.as_str() {
+            "auto" => Some(Self::Auto),
+            "ghostty" | "ghosttydark" => Some(Self::GhosttyDark),
+            "ghosttylight" => Some(Self::GhosttyLight),
+            "tokyonight" | "tokyonightnight" => Some(Self::TokyoNight),
+            "tokyonightday" | "tokyonightlight" => Some(Self::TokyoNightDay),
+            "catppuccinmocha" | "catppuccin" => Some(Self::CatppuccinMocha),
+            "catppuccinlatte" => Some(Self::CatppuccinLatte),
+            "onedark" | "atomonedark" | "onedarkpro" => Some(Self::OneDark),
+            "dracula" => Some(Self::Dracula),
+            "nord" => Some(Self::Nord),
+            "solarizeddark" | "solarizeddarkhighercontrast" => Some(Self::SolarizedDark),
+            "solarizedlight" => Some(Self::SolarizedLight),
+            "gruvboxdark" | "gruvbox" => Some(Self::GruvboxDark),
+            "gruvboxlight" => Some(Self::GruvboxLight),
+            _ => None,
+        }
+    }
 }
 
 /// Complete resolved 256-color palette for a terminal surface.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct TerminalTheme {
     /// Default text foreground color.
     pub foreground: Rgb,
@@ -169,15 +251,21 @@ pub struct TerminalTheme {
     pub background: Rgb,
     /// Default cursor color.
     pub cursor: Rgb,
+    /// Optional explicit text color rendered inside a filled block cursor (`None` falls back to
+    /// the background color for crisp inverted ink).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub cursor_text: Option<Rgb>,
     /// Selection highlight fill color.
     pub selection_bg: Rgb,
-    /// Optional explicit foreground color for selected cells.
+    /// Optional explicit foreground color for selected cells (`None` preserves each cell's ink).
+    #[cfg_attr(feature = "serde", serde(default))]
     pub selection_fg: Option<Rgb>,
     /// Background color for non-active search matches.
     pub search_match_bg: Rgb,
     /// Background color for the currently active search match.
     pub search_active_bg: Rgb,
     /// Full 256-color palette (`0..16` ANSI, `16..232` 6x6x6 cube, `232..256` grayscale ramp).
+    #[cfg_attr(feature = "serde", serde(with = "serde_palette"))]
     pub palette: [Rgb; 256],
 }
 
@@ -283,6 +371,33 @@ impl TerminalTheme {
                     Rgb::from_hex(0xc0caf5),
                 ],
             ),
+            TerminalThemeName::TokyoNightDay => Self::from_ansi16(
+                Rgb::from_hex(0x3760bf),
+                Rgb::from_hex(0xe1e2e7),
+                Rgb::from_hex(0x3760bf),
+                Rgb::from_hex(0xb6bfe2),
+                None,
+                Rgb::from_hex(0xc4c8da),
+                Rgb::from_hex(0xb15c00),
+                [
+                    Rgb::from_hex(0xe9e9ed),
+                    Rgb::from_hex(0xf52a65),
+                    Rgb::from_hex(0x587539),
+                    Rgb::from_hex(0x8c6c3e),
+                    Rgb::from_hex(0x2e7de9),
+                    Rgb::from_hex(0x9854f1),
+                    Rgb::from_hex(0x007197),
+                    Rgb::from_hex(0x6172b0),
+                    Rgb::from_hex(0xa1a6c5),
+                    Rgb::from_hex(0xf52a65),
+                    Rgb::from_hex(0x587539),
+                    Rgb::from_hex(0x8c6c3e),
+                    Rgb::from_hex(0x2e7de9),
+                    Rgb::from_hex(0x9854f1),
+                    Rgb::from_hex(0x007197),
+                    Rgb::from_hex(0x3760bf),
+                ],
+            ),
             TerminalThemeName::CatppuccinMocha => Self::from_ansi16(
                 Rgb::from_hex(0xcdd6f4),
                 Rgb::from_hex(0x1e1e2e),
@@ -308,6 +423,114 @@ impl TerminalTheme {
                     Rgb::from_hex(0xf5c2e7),
                     Rgb::from_hex(0x94e2d5),
                     Rgb::from_hex(0xa6adc8),
+                ],
+            ),
+            TerminalThemeName::CatppuccinLatte => Self::from_ansi16(
+                Rgb::from_hex(0x4c4f69),
+                Rgb::from_hex(0xeff1f5),
+                Rgb::from_hex(0xdc8a78),
+                Rgb::from_hex(0xacb0be),
+                Some(Rgb::from_hex(0x4c4f69)),
+                Rgb::from_hex(0xdce0e8),
+                Rgb::from_hex(0xfe640b),
+                [
+                    Rgb::from_hex(0x5c5f77),
+                    Rgb::from_hex(0xd20f39),
+                    Rgb::from_hex(0x40a02b),
+                    Rgb::from_hex(0xdf8e1d),
+                    Rgb::from_hex(0x1e66f5),
+                    Rgb::from_hex(0xea76cb),
+                    Rgb::from_hex(0x179299),
+                    Rgb::from_hex(0xacb0be),
+                    Rgb::from_hex(0x6c6f85),
+                    Rgb::from_hex(0xd20f39),
+                    Rgb::from_hex(0x40a02b),
+                    Rgb::from_hex(0xdf8e1d),
+                    Rgb::from_hex(0x1e66f5),
+                    Rgb::from_hex(0xea76cb),
+                    Rgb::from_hex(0x179299),
+                    Rgb::from_hex(0xbcc0cc),
+                ],
+            ),
+            TerminalThemeName::OneDark => Self::from_ansi16(
+                Rgb::from_hex(0xabb2bf),
+                Rgb::from_hex(0x282c34),
+                Rgb::from_hex(0x528bff),
+                Rgb::from_hex(0x3e4451),
+                None,
+                Rgb::from_hex(0x4b5263),
+                Rgb::from_hex(0xd19a66),
+                [
+                    Rgb::from_hex(0x282c34),
+                    Rgb::from_hex(0xe06c75),
+                    Rgb::from_hex(0x98c379),
+                    Rgb::from_hex(0xe5c07b),
+                    Rgb::from_hex(0x61afef),
+                    Rgb::from_hex(0xc678dd),
+                    Rgb::from_hex(0x56b6c2),
+                    Rgb::from_hex(0xabb2bf),
+                    Rgb::from_hex(0x5c6370),
+                    Rgb::from_hex(0xe06c75),
+                    Rgb::from_hex(0x98c379),
+                    Rgb::from_hex(0xe5c07b),
+                    Rgb::from_hex(0x61afef),
+                    Rgb::from_hex(0xc678dd),
+                    Rgb::from_hex(0x56b6c2),
+                    Rgb::from_hex(0xffffff),
+                ],
+            ),
+            TerminalThemeName::Dracula => Self::from_ansi16(
+                Rgb::from_hex(0xf8f8f2),
+                Rgb::from_hex(0x282a36),
+                Rgb::from_hex(0xf8f8f2),
+                Rgb::from_hex(0x44475a),
+                Some(Rgb::from_hex(0xffffff)),
+                Rgb::from_hex(0x6272a4),
+                Rgb::from_hex(0xffb86c),
+                [
+                    Rgb::from_hex(0x21222c),
+                    Rgb::from_hex(0xff5555),
+                    Rgb::from_hex(0x50fa7b),
+                    Rgb::from_hex(0xf1fa8c),
+                    Rgb::from_hex(0xbd93f9),
+                    Rgb::from_hex(0xff79c6),
+                    Rgb::from_hex(0x8be9fd),
+                    Rgb::from_hex(0xf8f8f2),
+                    Rgb::from_hex(0x6272a4),
+                    Rgb::from_hex(0xff6e6e),
+                    Rgb::from_hex(0x69ff94),
+                    Rgb::from_hex(0xffffa5),
+                    Rgb::from_hex(0xd6acff),
+                    Rgb::from_hex(0xff92df),
+                    Rgb::from_hex(0xa4ffff),
+                    Rgb::from_hex(0xffffff),
+                ],
+            ),
+            TerminalThemeName::Nord => Self::from_ansi16(
+                Rgb::from_hex(0xd8dee9),
+                Rgb::from_hex(0x2e3440),
+                Rgb::from_hex(0xd8dee9),
+                Rgb::from_hex(0x434c5e),
+                None,
+                Rgb::from_hex(0x4c566a),
+                Rgb::from_hex(0xebcb8b),
+                [
+                    Rgb::from_hex(0x3b4252),
+                    Rgb::from_hex(0xbf616a),
+                    Rgb::from_hex(0xa3be8c),
+                    Rgb::from_hex(0xebcb8b),
+                    Rgb::from_hex(0x81a1c1),
+                    Rgb::from_hex(0xb48ead),
+                    Rgb::from_hex(0x88c0d0),
+                    Rgb::from_hex(0xe5e9f0),
+                    Rgb::from_hex(0x4c566a),
+                    Rgb::from_hex(0xbf616a),
+                    Rgb::from_hex(0xa3be8c),
+                    Rgb::from_hex(0xebcb8b),
+                    Rgb::from_hex(0x81a1c1),
+                    Rgb::from_hex(0xb48ead),
+                    Rgb::from_hex(0x8fbcbb),
+                    Rgb::from_hex(0xeceff4),
                 ],
             ),
             TerminalThemeName::SolarizedDark => Self::from_ansi16(
@@ -391,6 +614,33 @@ impl TerminalTheme {
                     Rgb::from_hex(0xebdbb2),
                 ],
             ),
+            TerminalThemeName::GruvboxLight => Self::from_ansi16(
+                Rgb::from_hex(0x3c3836),
+                Rgb::from_hex(0xfbf1c7),
+                Rgb::from_hex(0x3c3836),
+                Rgb::from_hex(0xd5c4a1),
+                Some(Rgb::from_hex(0x282828)),
+                Rgb::from_hex(0xebdbb2),
+                Rgb::from_hex(0xaf3a03),
+                [
+                    Rgb::from_hex(0xfbf1c7),
+                    Rgb::from_hex(0xcc241d),
+                    Rgb::from_hex(0x98971a),
+                    Rgb::from_hex(0xd79921),
+                    Rgb::from_hex(0x458588),
+                    Rgb::from_hex(0xb16286),
+                    Rgb::from_hex(0x689d6a),
+                    Rgb::from_hex(0x7c6f64),
+                    Rgb::from_hex(0x928374),
+                    Rgb::from_hex(0x9d0006),
+                    Rgb::from_hex(0x79740e),
+                    Rgb::from_hex(0xb57614),
+                    Rgb::from_hex(0x076678),
+                    Rgb::from_hex(0x8f3f71),
+                    Rgb::from_hex(0x427b58),
+                    Rgb::from_hex(0x3c3836),
+                ],
+            ),
         }
     }
 
@@ -402,6 +652,125 @@ impl TerminalTheme {
         out.foreground = Rgb::from_color(theme.foreground);
         out.cursor = Rgb::from_color(theme.accent);
         out
+    }
+
+    /// Parses a Ghostty `key = value` theme string (supporting `palette = <idx>=<color>`,
+    /// `background`, `foreground`, `cursor-color`, `cursor-text`, `selection-background`,
+    /// `selection-foreground`, `search-background`, and `search-selected-background`).
+    ///
+    /// Starts from [`TerminalTheme::default()`] and overrides every recognized color key.
+    pub fn from_ghostty_str(input: &str) -> Self {
+        let mut theme = Self::default();
+        theme.apply_ghostty_str(input);
+        theme
+    }
+
+    /// Reads and parses a Ghostty theme file from `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if `path` cannot be read as UTF-8 text.
+    pub fn from_ghostty_file(path: impl AsRef<Path>) -> std::io::Result<Self> {
+        let text = std::fs::read_to_string(path)?;
+        Ok(Self::from_ghostty_str(&text))
+    }
+
+    /// Applies Ghostty `key = value` theme overrides in place, returning `true` if at least one
+    /// color property was updated.
+    pub fn apply_ghostty_str(&mut self, input: &str) -> bool {
+        let mut changed = false;
+        for raw_line in input.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((raw_key, raw_val)) = line.split_once('=') else {
+                continue;
+            };
+            let key = raw_key.trim();
+            let val = strip_ghostty_quotes(raw_val.trim());
+            if self.apply_ghostty_entry(key, val) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Applies a single Ghostty theme `key = value` entry, returning `true` if recognized and valid.
+    pub(crate) fn apply_ghostty_entry(&mut self, key: &str, val: &str) -> bool {
+        match key {
+            "foreground" => {
+                if let Some(c) = Rgb::parse(val) {
+                    self.foreground = c;
+                    return true;
+                }
+            }
+            "background" => {
+                if let Some(c) = Rgb::parse(val) {
+                    self.background = c;
+                    return true;
+                }
+            }
+            "cursor-color" => {
+                if val.eq_ignore_ascii_case("cell-foreground") {
+                    self.cursor = self.foreground;
+                    return true;
+                }
+                if let Some(c) = Rgb::parse(val) {
+                    self.cursor = c;
+                    return true;
+                }
+            }
+            "cursor-text" => {
+                if val.is_empty() || val.eq_ignore_ascii_case("cell-background") {
+                    self.cursor_text = None;
+                    return true;
+                }
+                if let Some(c) = Rgb::parse(val) {
+                    self.cursor_text = Some(c);
+                    return true;
+                }
+            }
+            "selection-background" => {
+                if let Some(c) = Rgb::parse(val) {
+                    self.selection_bg = c;
+                    return true;
+                }
+            }
+            "selection-foreground" => {
+                if val.is_empty() || val.eq_ignore_ascii_case("cell-foreground") {
+                    self.selection_fg = None;
+                    return true;
+                }
+                if let Some(c) = Rgb::parse(val) {
+                    self.selection_fg = Some(c);
+                    return true;
+                }
+            }
+            "search-background" => {
+                if let Some(c) = Rgb::parse(val) {
+                    self.search_match_bg = c;
+                    return true;
+                }
+            }
+            "search-selected-background" => {
+                if let Some(c) = Rgb::parse(val) {
+                    self.search_active_bg = c;
+                    return true;
+                }
+            }
+            "palette" => {
+                if let Some((idx_str, color_str)) = val.split_once('=')
+                    && let Ok(idx) = idx_str.trim().parse::<u8>()
+                    && let Some(c) = Rgb::parse(color_str.trim())
+                {
+                    self.palette[usize::from(idx)] = c;
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        false
     }
 
     /// Builds a full 256-color theme from custom foreground, background, cursor, highlight colors,
@@ -421,6 +790,7 @@ impl TerminalTheme {
             foreground,
             background,
             cursor,
+            cursor_text: None,
             selection_bg,
             selection_fg,
             search_match_bg,
@@ -450,10 +820,38 @@ impl TerminalTheme {
         self
     }
 
+    /// Returns a copy with `cursor_text` replaced (`None` uses the terminal background color).
+    #[must_use]
+    pub fn with_cursor_text(mut self, color: Option<Rgb>) -> Self {
+        self.cursor_text = color;
+        self
+    }
+
     /// Returns a copy with `selection_bg` replaced.
     #[must_use]
     pub fn with_selection_bg(mut self, color: Rgb) -> Self {
         self.selection_bg = color;
+        self
+    }
+
+    /// Returns a copy with `selection_fg` replaced (`None` preserves cell foreground ink).
+    #[must_use]
+    pub fn with_selection_fg(mut self, color: Option<Rgb>) -> Self {
+        self.selection_fg = color;
+        self
+    }
+
+    /// Returns a copy with `search_match_bg` replaced.
+    #[must_use]
+    pub fn with_search_match_bg(mut self, color: Rgb) -> Self {
+        self.search_match_bg = color;
+        self
+    }
+
+    /// Returns a copy with `search_active_bg` replaced.
+    #[must_use]
+    pub fn with_search_active_bg(mut self, color: Rgb) -> Self {
+        self.search_active_bg = color;
         self
     }
 
@@ -462,6 +860,50 @@ impl TerminalTheme {
     pub fn with_palette_color(mut self, index: u8, color: Rgb) -> Self {
         self.palette[usize::from(index)] = color;
         self
+    }
+}
+
+pub(crate) fn strip_ghostty_quotes(val: &str) -> &str {
+    if val.len() >= 2
+        && ((val.starts_with('"') && val.ends_with('"'))
+            || (val.starts_with('\'') && val.ends_with('\'')))
+    {
+        &val[1..val.len() - 1]
+    } else {
+        val
+    }
+}
+
+#[cfg(feature = "serde")]
+mod serde_palette {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+
+    use super::{Rgb, build_palette_256};
+
+    pub fn serialize<S: Serializer>(
+        palette: &[Rgb; 256],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        palette.as_slice().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[Rgb; 256], D::Error> {
+        let items = Vec::<Rgb>::deserialize(deserializer)?;
+        match items.len() {
+            256 => {
+                let mut arr = [Rgb(0, 0, 0); 256];
+                arr.copy_from_slice(&items);
+                Ok(arr)
+            }
+            16 => {
+                let mut ansi16 = [Rgb(0, 0, 0); 16];
+                ansi16.copy_from_slice(&items);
+                Ok(build_palette_256(&ansi16))
+            }
+            other => {
+                Err(D::Error::custom(format!("expected 16 or 256 palette colors, got {other}")))
+            }
+        }
     }
 }
 
@@ -546,6 +988,7 @@ mod tests {
     fn rgb_parse_and_palette() {
         assert_eq!(Rgb::parse("#f80"), Some(Rgb(0xff, 0x88, 0x00)));
         assert_eq!(Rgb::parse("#1a1b26"), Some(Rgb(0x1a, 0x1b, 0x26)));
+        assert_eq!(Rgb::parse("1a1b26"), Some(Rgb(0x1a, 0x1b, 0x26)));
         assert_eq!(Rgb::parse("rgb:ff/80/00"), Some(Rgb(0xff, 0x80, 0x00)));
         assert_eq!(Rgb::parse("white"), Some(Rgb(255, 255, 255)));
         assert_eq!(Rgb::parse("   "), None);
@@ -555,6 +998,80 @@ mod tests {
         assert_eq!(theme.palette[231], Rgb(255, 255, 255));
         assert_eq!(theme.palette[232], Rgb(8, 8, 8));
         assert_eq!(theme.palette[255], Rgb(238, 238, 238));
+    }
+
+    #[test]
+    fn all_presets_and_name_parsing() {
+        let all = TerminalThemeName::all();
+        assert_eq!(all.len(), 14);
+        for &preset in all {
+            let dark = TerminalTheme::from_name(preset, true);
+            let light = TerminalTheme::from_name(preset, false);
+            assert_ne!(dark.foreground, dark.background);
+            assert_ne!(light.foreground, light.background);
+        }
+
+        assert_eq!(TerminalThemeName::parse("Tokyo Night"), Some(TerminalThemeName::TokyoNight));
+        assert_eq!(
+            TerminalThemeName::parse("tokyo-night-day"),
+            Some(TerminalThemeName::TokyoNightDay)
+        );
+        assert_eq!(
+            TerminalThemeName::parse("Catppuccin Mocha"),
+            Some(TerminalThemeName::CatppuccinMocha)
+        );
+        assert_eq!(
+            TerminalThemeName::parse("catppuccin_latte"),
+            Some(TerminalThemeName::CatppuccinLatte)
+        );
+        assert_eq!(TerminalThemeName::parse("One Dark"), Some(TerminalThemeName::OneDark));
+        assert_eq!(TerminalThemeName::parse("dracula"), Some(TerminalThemeName::Dracula));
+        assert_eq!(TerminalThemeName::parse("Nord"), Some(TerminalThemeName::Nord));
+        assert_eq!(
+            TerminalThemeName::parse("Solarized Dark"),
+            Some(TerminalThemeName::SolarizedDark)
+        );
+        assert_eq!(
+            TerminalThemeName::parse("solarized-light"),
+            Some(TerminalThemeName::SolarizedLight)
+        );
+        assert_eq!(TerminalThemeName::parse("Gruvbox Dark"), Some(TerminalThemeName::GruvboxDark));
+        assert_eq!(
+            TerminalThemeName::parse("gruvbox_light"),
+            Some(TerminalThemeName::GruvboxLight)
+        );
+        assert_eq!(TerminalThemeName::parse("unknown-theme"), None);
+    }
+
+    #[test]
+    fn ghostty_theme_format_parsing() {
+        let raw = r##"
+            # Sample Ghostty theme file
+            background = 1a1b26
+            foreground = "#c0caf5"
+            cursor-color = #7aa2f7
+            cursor-text = '#00ffff'
+            selection-background = 33467c
+            selection-foreground = #00ff00
+            search-background = #e0af68
+            search-selected-background = #ff9e64
+            palette = 0=#15161e
+            palette = 1=f7768e
+            palette = 200=#ff00af
+            unrecognized-key = ignored
+        "##;
+        let theme = TerminalTheme::from_ghostty_str(raw);
+        assert_eq!(theme.background, Rgb(0x1a, 0x1b, 0x26));
+        assert_eq!(theme.foreground, Rgb(0xc0, 0xca, 0xf5));
+        assert_eq!(theme.cursor, Rgb(0x7a, 0xa2, 0xf7));
+        assert_eq!(theme.cursor_text, Some(Rgb(0x00, 0xff, 0xff)));
+        assert_eq!(theme.selection_bg, Rgb(0x33, 0x46, 0x7c));
+        assert_eq!(theme.selection_fg, Some(Rgb(0x00, 0xff, 0x00)));
+        assert_eq!(theme.search_match_bg, Rgb(0xe0, 0xaf, 0x68));
+        assert_eq!(theme.search_active_bg, Rgb(0xff, 0x9e, 0x64));
+        assert_eq!(theme.palette[0], Rgb(0x15, 0x16, 0x1e));
+        assert_eq!(theme.palette[1], Rgb(0xf7, 0x76, 0x8e));
+        assert_eq!(theme.palette[200], Rgb(0xff, 0x00, 0xaf));
     }
 
     #[test]

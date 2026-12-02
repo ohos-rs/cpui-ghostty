@@ -361,6 +361,12 @@ impl Terminal {
         &self.config
     }
 
+    /// Returns the currently active resolved [`TerminalTheme`].
+    #[inline]
+    pub fn theme(&self) -> &TerminalTheme {
+        self.engine.theme()
+    }
+
     /// Returns the currently measured [`CellMetrics`].
     #[inline]
     pub const fn metrics(&self) -> CellMetrics {
@@ -441,6 +447,52 @@ impl Terminal {
         self.theme_fingerprint = None;
         let start = self.pending_outbound.len();
         self.engine.set_theme_with_report(theme, &mut self.pending_outbound);
+        self.flush_pending_outbound_range(start);
+        self.bump_config_rev();
+    }
+
+    /// Installs an adaptive pair of light and dark [`TerminalTheme`] palettes that automatically
+    /// switch with CPUI's theme polarity (matching Ghostty's `theme = dark:...,light:...`).
+    pub fn set_adaptive_theme(&mut self, light: TerminalTheme, dark: TerminalTheme) {
+        self.config.theme = ThemeSource::Adaptive { light: Box::new(light), dark: Box::new(dark) };
+        self.theme_fingerprint = None;
+        self.bump_config_rev();
+    }
+
+    /// Hot-reloads Ghostty `key = value` configuration overrides onto this live terminal
+    /// (updating theme, font size/line-height, cursor style/blink, contrast, clipboard policy,
+    /// Option-as-Alt, and Kitty storage limit immediately).
+    pub fn apply_ghostty_config_str(&mut self, input: &str) {
+        let prev_font = (self.config.font_size, self.config.line_height);
+        self.config.apply_ghostty_str(input);
+        if (self.config.font_size - prev_font.0).abs() > 0.01
+            || (self.config.line_height - prev_font.1).abs() > 0.01
+        {
+            self.metrics.measured = false;
+        }
+        self.engine.set_default_cursor_style(self.config.cursor_style, self.config.cursor_blink);
+        self.engine.set_clipboard_write_allowed(self.config.clipboard_write_allowed);
+        self.engine.set_clipboard_read_allowed(self.config.clipboard_read_allowed);
+        self.engine.set_option_as_alt(self.config.option_as_alt);
+        #[cfg(feature = "kitty-graphics")]
+        self.engine.set_kitty_storage_limit(self.config.kitty_storage_limit_bytes);
+
+        let dark_hint = self.engine.theme().background.is_dark();
+        let next_theme = match &self.config.theme {
+            ThemeSource::Preset(name) => TerminalTheme::from_name(*name, dark_hint),
+            ThemeSource::Custom(t) => (**t).clone(),
+            ThemeSource::Adaptive { light, dark } => {
+                if dark_hint {
+                    (**dark).clone()
+                } else {
+                    (**light).clone()
+                }
+            }
+            ThemeSource::FollowCpui => TerminalTheme::from_name(TerminalThemeName::Auto, dark_hint),
+        };
+        self.theme_fingerprint = None;
+        let start = self.pending_outbound.len();
+        self.engine.set_theme_with_report(next_theme, &mut self.pending_outbound);
         self.flush_pending_outbound_range(start);
         self.bump_config_rev();
     }
@@ -1055,6 +1107,23 @@ impl Terminal {
                     self.bump_config_rev();
                 }
             }
+            ThemeSource::Adaptive { light, dark } => {
+                let is_dark = ui.theme().is_dark();
+                let fp = (is_dark, Color::hex(1), Color::hex(0), Color::hex(0));
+                if self.theme_fingerprint != Some(fp) {
+                    let is_initial = self.theme_fingerprint.is_none();
+                    self.theme_fingerprint = Some(fp);
+                    let theme = if is_dark { (**dark).clone() } else { (**light).clone() };
+                    if is_initial {
+                        self.engine.set_theme(theme);
+                    } else {
+                        let start = self.pending_outbound.len();
+                        self.engine.set_theme_with_report(theme, &mut self.pending_outbound);
+                        self.flush_pending_outbound_range(start);
+                    }
+                    self.bump_config_rev();
+                }
+            }
             ThemeSource::Preset(_) | ThemeSource::Custom(_) => {}
         }
     }
@@ -1491,6 +1560,7 @@ fn resolve_initial_theme(config: &TerminalConfig) -> TerminalTheme {
         ThemeSource::Preset(name) => TerminalTheme::from_name(*name, true),
         ThemeSource::FollowCpui => TerminalTheme::default(),
         ThemeSource::Custom(theme) => (**theme).clone(),
+        ThemeSource::Adaptive { dark, .. } => (**dark).clone(),
     }
 }
 
