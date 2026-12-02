@@ -812,6 +812,337 @@ fn offscreen_renders_selection_fg_and_cursor_text() {
     );
 }
 
+#[test]
+fn vector_box_drawing_braille_visual_bell_opacity_and_file_hover() {
+    use std::time::{Duration, Instant};
+
+    let config = TerminalConfig::new()
+        .theme_preset(TerminalThemeName::TokyoNight)
+        .font_size(14.0)
+        .cursor_blink(false)
+        .visual_bell(true)
+        .unfocused_opacity(0.6)
+        .padding_xy(12.0, 8.0);
+    let mut target = Offscreen::new(640.0, 320.0, 2.0).unwrap();
+    let mut ctx = Context::new(Theme::dark());
+    let mut app = SingleTerminalApp::new(config);
+    let t0 = Instant::now();
+    ctx.input.time = Some(t0);
+
+    for i in 0..3u64 {
+        ctx.input.time = Some(t0 + Duration::from_millis(i * 16));
+        ctx.frame(&mut target, &mut app);
+    }
+    focus_terminal(&mut ctx, &mut target, &mut app);
+
+    // Render all Box Drawing styles (light, heavy, double, dashed, rounded, diagonal) + Braille.
+    app.terminal.feed(
+        concat!(
+            "╭───┬───╮ ╔═══╦═══╗ ┏━━━┳━━━┓\r\n",
+            "│ ╱ │ ╲ │ ║ ╳ ║ ┄ ║ ┃ ┅ ┃ ┆ ┃\r\n",
+            "╰───┴───╯ ╚═══╩═══╝ ┗━━━┻━━━┛\r\n",
+            "Braille: ⠀⠁⠂⠃⠄⠅⠆⠇⣿\r\n",
+        )
+        .as_bytes(),
+    );
+    ctx.input.time = Some(t0 + Duration::from_millis(80));
+    let out = ctx.frame(&mut target, &mut app);
+    assert!(out.drawn);
+    let focused_baseline = target.snapshot().pixels.clone();
+    let bg_px = focused_baseline[0];
+    let non_bg = focused_baseline.iter().filter(|&&p| p != bg_px).count();
+    assert!(non_bg > 300, "box drawing & braille glyphs must visibly paint (non_bg={non_bg})");
+
+    // Idle frame stays zero-damage.
+    ctx.input.time = Some(t0 + Duration::from_millis(96));
+    assert_eq!(ctx.frame(&mut target, &mut app).damaged, 0.0);
+
+    // Trigger visual bell via BEL (0x07): pixels must visibly brighten, then settle back after decay.
+    app.terminal.feed(b"\x07");
+    ctx.input.time = Some(t0 + Duration::from_millis(112));
+    ctx.frame(&mut target, &mut app);
+    let during_bell = target.snapshot().pixels.clone();
+    let bell_diff = focused_baseline.iter().zip(&during_bell).filter(|(a, b)| a != b).count();
+    assert!(bell_diff > 1_000, "visual bell must tint framebuffer (diff={bell_diff})");
+
+    // Advance past bell duration (140 ms): pixels return cleanly to baseline.
+    ctx.input.time = Some(t0 + Duration::from_millis(400));
+    ctx.frame(&mut target, &mut app);
+    let after_bell = target.snapshot().pixels.clone();
+    assert_eq!(
+        after_bell, focused_baseline,
+        "framebuffer should recover cleanly after visual bell"
+    );
+
+    // File-hover drop highlight draws an accent frame around the terminal rect.
+    let r = app.last_rect;
+    ctx.input.pointer = Some((r.x + 20.0, r.y + 20.0));
+    ctx.input.file_hover = true;
+    ctx.input.time = Some(t0 + Duration::from_millis(420));
+    ctx.frame(&mut target, &mut app);
+    let with_hover = target.snapshot().pixels.clone();
+    let hover_diff = focused_baseline.iter().zip(&with_hover).filter(|(a, b)| a != b).count();
+    assert!(hover_diff > 50, "file_hover must render a drop-target border (diff={hover_diff})");
+    ctx.input.file_hover = false;
+
+    // Translucent background_opacity renders cleanly without opaque-fast-path issues.
+    let mut trans_app = SingleTerminalApp::new(
+        TerminalConfig::new().background_opacity(0.65).cursor_opacity(0.8).cursor_blink(false),
+    );
+    ctx.frame(&mut target, &mut trans_app);
+    trans_app.terminal.feed(b"Translucent surface\r\n");
+    let trans_out = ctx.frame(&mut target, &mut trans_app);
+    assert!(trans_out.drawn);
+}
+
+#[test]
+fn native_gesture_autoscroll_shift_click_copy_on_select_click_to_move_and_hscroll() {
+    use std::time::{Duration, Instant};
+
+    let config = TerminalConfig::new()
+        .font_size(14.0)
+        .cursor_blink(false)
+        .copy_on_select(CopyOnSelect::Clipboard)
+        .cursor_click_to_move(true);
+    let mut target = Offscreen::new(640.0, 260.0, 1.0).unwrap();
+    let mut ctx = Context::new(Theme::dark());
+    let mut app = SingleTerminalApp::new(config);
+    let t0 = Instant::now();
+    ctx.input.time = Some(t0);
+
+    for i in 0..3u64 {
+        ctx.input.time = Some(t0 + Duration::from_millis(i * 16));
+        ctx.frame(&mut target, &mut app);
+    }
+
+    // Populate scrollback so edge autoscroll can scroll upward into history.
+    for i in 0..80 {
+        app.terminal.feed(format!("history-line-{i:03} alpha beta gamma\r\n").as_bytes());
+    }
+    ctx.input.time = Some(t0 + Duration::from_millis(60));
+    ctx.frame(&mut target, &mut app);
+    let initial_offset = app.terminal.scrollbar().offset;
+    assert!(initial_offset > 30, "expected scrollback history");
+
+    // 1. Start drag inside terminal, then drag above top edge to trigger native autoscroll.
+    let r = app.last_rect;
+    ctx.input.pointer = Some((r.x + 40.0, r.y + 80.0));
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.input.time = Some(t0 + Duration::from_millis(100));
+    ctx.frame(&mut target, &mut app);
+
+    ctx.input.pressed = false;
+    ctx.input.pointer = Some((r.x + 20.0, r.y - 20.0));
+    for step in 1..=6u64 {
+        ctx.input.time = Some(t0 + Duration::from_millis(100 + step * 50));
+        ctx.frame(&mut target, &mut app);
+    }
+    let scrolled_offset = app.terminal.scrollbar().offset;
+    assert!(
+        scrolled_offset < initial_offset,
+        "dragging above viewport must autoscroll upward (before={initial_offset}, after={scrolled_offset})"
+    );
+    assert!(app.terminal.selection_text().is_some(), "drag autoscroll must maintain selection");
+
+    // Release pointer (copy-on-select triggers cleanly).
+    ctx.input.down = false;
+    ctx.input.released = true;
+    ctx.input.time = Some(t0 + Duration::from_millis(450));
+    ctx.frame(&mut target, &mut app);
+    ctx.input.released = false;
+
+    // 2. Shift+Click extends existing selection cleanly.
+    let sel_before = app.terminal.selection_text().unwrap_or_default();
+    ctx.input.shift = true;
+    ctx.input.pointer = Some((r.x + 180.0, r.y + 180.0));
+    ctx.input.pressed = true;
+    ctx.input.time = Some(t0 + Duration::from_millis(500));
+    ctx.frame(&mut target, &mut app);
+    ctx.input.pressed = false;
+    ctx.input.shift = false;
+    let sel_after = app.terminal.selection_text().unwrap_or_default();
+    assert!(!sel_after.is_empty() && sel_after != sel_before);
+
+    // 3. `cursor-click-to-move`: single click inside an OSC 133 prompt emits arrow keys.
+    app.terminal.reset();
+    app.terminal.feed(b"\x1b]133;A\x07$ hello world");
+    ctx.input.time = Some(t0 + Duration::from_millis(600));
+    ctx.frame(&mut target, &mut app);
+    assert!(app.terminal.is_cursor_at_prompt());
+    let metrics = app.terminal.metrics();
+    let (pad_x, pad_y) = app.terminal.config().effective_padding();
+    // Cursor is at col 13 (`$ hello world`); click at col 5 (`l`) -> expect 8 Left arrows.
+    let click_x = r.x + pad_x + 5.5 * metrics.cell_width;
+    let click_y = r.y + pad_y + 0.5 * metrics.line_height;
+    app.last_outbound.clear();
+    ctx.input.pointer = Some((click_x, click_y));
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.input.time = Some(t0 + Duration::from_millis(1200));
+    ctx.frame(&mut target, &mut app);
+    ctx.input.pressed = false;
+    ctx.input.down = false;
+    ctx.input.released = true;
+    ctx.input.time = Some(t0 + Duration::from_millis(1220));
+    ctx.frame(&mut target, &mut app);
+    ctx.input.released = false;
+    assert_eq!(
+        app.last_outbound,
+        b"\x1b[D".repeat(8),
+        "single click inside OSC 133 prompt must emit Left arrow steps"
+    );
+
+    // 4. Horizontal wheel (`scroll_x`) encodes SGR WheelLeft / WheelRight in mouse tracking mode.
+    app.terminal.feed(b"\x1b[?1000h\x1b[?1006h");
+    app.last_outbound.clear();
+    ctx.input.pointer = Some((r.x + 50.0, r.y + 50.0));
+    ctx.input.scroll_x = 40.0;
+    ctx.input.time = Some(t0 + Duration::from_millis(1300));
+    ctx.frame(&mut target, &mut app);
+    let hscroll = String::from_utf8_lossy(&app.last_outbound);
+    assert!(
+        hscroll.contains("\x1b[<67;"),
+        "horizontal scroll right in SGR mouse mode must emit button 67, got {hscroll:?}"
+    );
+}
+
+#[test]
+fn zoom_custom_keybinds_search_bar_and_context_menu() {
+    let config = TerminalConfig::from_ghostty_str(
+        r#"
+        font-size = 14
+        keybind = ctrl+shift+z=text:CUSTOM_BIND\n
+        keybind = ctrl+shift+u=esc:[5~
+        keybind = ctrl+shift+x=increase_font_size:2
+        "#,
+    );
+    let mut target = Offscreen::new(640.0, 360.0, 1.0).unwrap();
+    let mut ctx = Context::new(Theme::dark());
+    let mut app = SingleTerminalApp::new(config);
+
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut app);
+    }
+    focus_terminal(&mut ctx, &mut target, &mut app);
+    app.terminal.feed(b"needle alpha\r\nother line\r\nneedle beta\r\n");
+    ctx.frame(&mut target, &mut app);
+
+    // 1. Custom text, esc, and font zoom keybinds.
+    app.last_outbound.clear();
+    ctx.input.shortcuts.push(Shortcut::new('z').ctrl().shift());
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(app.last_outbound, b"CUSTOM_BIND\n");
+
+    app.last_outbound.clear();
+    ctx.input.shortcuts.push(Shortcut::new('u').ctrl().shift());
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(app.last_outbound, b"\x1b[5~");
+
+    ctx.input.shortcuts.push(Shortcut::new('x').ctrl().shift());
+    ctx.frame(&mut target, &mut app);
+    assert!((app.terminal.config().font_size - 16.0).abs() < 1e-4);
+
+    // Built-in reset zoom shortcut (`Cmd+0` on Apple, `Ctrl+0` elsewhere).
+    ctx.input.shortcuts.push(Shortcut::command('0'));
+    ctx.frame(&mut target, &mut app);
+    assert!((app.terminal.config().font_size - 14.0).abs() < 1e-4);
+
+    // 2. Built-in floating search bar opens, renders cleanly, and closes cleanly.
+    assert!(!app.terminal.is_search_open());
+    app.terminal.open_search();
+    assert!(app.terminal.is_search_open());
+    let open_out = ctx.frame(&mut target, &mut app);
+    assert!(open_out.drawn);
+    app.terminal.close_search();
+    assert!(!app.terminal.is_search_open());
+    ctx.frame(&mut target, &mut app);
+
+    // 3. Built-in right-click context menu opens cleanly on secondary click.
+    let r = app.last_rect;
+    ctx.input.pointer = Some((r.x + 40.0, r.y + 40.0));
+    ctx.input.secondary = true;
+    let menu_out = ctx.frame(&mut target, &mut app);
+    assert!(menu_out.drawn);
+}
+
+#[test]
+fn group3_vt_apis_overscan_da_xtversion_anchor_ground_and_clipboard_reply() {
+    let mut cfg = TerminalConfig::new().initial_size(80, 12).scrollback_lines(500);
+    cfg.render_overscan_rows = 2;
+    let mut term = Terminal::new(cfg);
+
+    // 1. Overscan keeps visible viewport exact while scrolling.
+    assert_eq!(term.engine().render_overscan(), (2, 2));
+    assert!(term.set_render_overscan(3, 3));
+    assert_eq!(term.engine().render_overscan(), (3, 3));
+
+    // 2. Custom XTVERSION (`CSI > q`) and DA1/DA2 (`CSI c` / `CSI > c`).
+    term.set_xtversion(Some(String::from("my-cpui-term 9.9")));
+    term.set_device_attributes(Some(DeviceAttributesConfig {
+        primary_conformance: 65,
+        primary_features: vec![22, 52],
+        secondary_device_type: 65,
+        secondary_firmware_version: 42,
+        secondary_rom_cartridge: 0,
+        tertiary_unit_id: 7,
+    }));
+    let mut evs = Vec::new();
+    term.engine_mut().feed(b"\x1b[>q\x1b[c\x1b[>c", &mut evs);
+    let replies: String = evs
+        .iter()
+        .filter_map(|e| match e {
+            TerminalEvent::PtyWrite(b) => Some(String::from_utf8_lossy(b).into_owned()),
+            _ => None,
+        })
+        .collect();
+    assert!(replies.contains("my-cpui-term 9.9"), "expected custom XTVERSION in {replies:?}");
+    assert!(replies.contains("\x1b[?65;22;52c"), "expected custom DA1 in {replies:?}");
+    assert!(replies.contains("\x1b[>65;42;0c"), "expected custom DA2 in {replies:?}");
+
+    // 3. Terminfo name, glyph protocol toggle, and DEC mode default.
+    assert!(term.set_terminfo_name(Some("xterm-256color")));
+    assert!(term.set_glyph_protocol_enabled(true));
+    assert!(term.set_glyph_protocol_enabled(false));
+    assert!(term.set_dec_mode_default(1004, true));
+
+    // 4. `feed_until_ground` stops cleanly at the exact byte where an in-flight sequence returns
+    //    to ground state (and returns `Some(0)` if already at ground).
+    assert_eq!(term.feed_until_ground(b"already-ground"), Some(0));
+    term.feed(b"\x1b[31");
+    assert!(!term.engine().is_vt_ground());
+    let rest = b"mRED\x1b[0m";
+    let stopped = term.feed_until_ground(rest);
+    assert_eq!(stopped, Some(1), "must stop immediately after finishing CSI SGR with 'm'");
+    assert!(term.engine().is_vt_ground());
+    term.feed(&rest[stopped.unwrap()..]);
+    assert!(term.engine().screen_text().contains("RED"));
+
+    // 5. `track_viewport_cell` survives scrolling into scrollback!
+    term.reset();
+    term.feed(b"ANCHOR_ROW_TEXT\r\n");
+    let anchor = term.track_viewport_cell(0, 0).expect("tracked grid anchor");
+    assert!(anchor.is_valid());
+    assert_eq!(term.resolve_anchor_viewport(&anchor), Some((0, 0)));
+    for i in 0..40 {
+        term.feed(format!("push-line-{i:02}\r\n").as_bytes());
+    }
+    assert!(anchor.is_valid());
+    // Scrolled off the visible 12-row viewport, but still resolvable in absolute screen space!
+    assert_eq!(term.resolve_anchor_viewport(&anchor), None);
+    assert_eq!(term.resolve_anchor_screen(&anchor), Some((0, 0)));
+
+    // 6. `reply_clipboard_read` encodes and queues OSC 52 reply directly.
+    let mut target = Offscreen::new(400.0, 200.0, 1.0).unwrap();
+    let mut ctx = Context::new(Theme::dark());
+    let mut app = SingleTerminalApp::new(TerminalConfig::new().clipboard_read_allowed(true));
+    ctx.frame(&mut target, &mut app);
+    app.last_outbound.clear();
+    app.terminal.reply_clipboard_read("c", "secret");
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(app.last_outbound, b"\x1b]52;c;c2VjcmV0\x1b\\");
+}
+
 #[cfg(feature = "serde")]
 #[test]
 fn serde_traits_compile_for_config_and_theme() {
@@ -822,6 +1153,11 @@ fn serde_traits_compile_for_config_and_theme() {
     assert_serde::<TerminalTheme>();
     assert_serde::<CursorStyle>();
     assert_serde::<OptionAsAlt>();
+    assert_serde::<CopyOnSelect>();
+    assert_serde::<KeyTriggerCode>();
+    assert_serde::<KeyTrigger>();
+    assert_serde::<TerminalAction>();
+    assert_serde::<KeyBinding>();
     assert_serde::<ThemeSource>();
     assert_serde::<TerminalConfig>();
 }

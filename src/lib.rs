@@ -69,22 +69,27 @@ mod widget;
 use std::path::PathBuf;
 
 pub use config::{
-    CursorStyle, OptionAsAlt, TerminalConfig, ThemeSource, ghostty_config_paths, ghostty_theme_dirs,
+    CopyOnSelect, CursorStyle, KeyBinding, KeyTrigger, KeyTriggerCode, OptionAsAlt, TerminalAction,
+    TerminalConfig, ThemeSource, ghostty_config_paths, ghostty_theme_dirs,
 };
 pub use engine::{
-    BgSpan, CachedRow, CellAttrs, CellRun, CompressionMode, CompressionResult, DetectedLink,
-    DetectedLinkKind, FormatKind, GhosttyEngine, HighlightSpan, ImageLayerKind, MemoryUsage,
+    AutoscrollDirection, BgSpan, CachedRow, CellAttrs, CellRun, CompressionMode, CompressionResult,
+    DetectedLink, DetectedLinkKind, DeviceAttributesConfig, FormatKind, GestureGeometry,
+    GesturePressOutcome, GhosttyEngine, GridAnchor, HighlightSpan, ImageLayerKind, MemoryUsage,
     MouseButton, ProgressState, ScrollbarInfo, SemanticPromptKind, StyleFlags, TerminalEvent,
     UnderlineKind, ViewportBuffer, ViewportCursor,
 };
 #[cfg(feature = "kitty-graphics")]
 pub use engine::{ImagePlacement, ImageTexture};
-pub use input::{InputOutcome, LocalAction, TERMINAL_KEYS, translate_frame_input};
+pub use input::{
+    InputOutcome, LocalAction, TERMINAL_KEYS, translate_frame_input,
+    translate_frame_input_with_keybinds,
+};
 #[cfg(feature = "pty")]
 pub use pty::{DEFAULT_MAX_PENDING_BYTES, PtyConfig, PtySession, default_shell_program};
 pub use render::{
     CellMetrics, PaintOverlay, PaintScratch, SCROLLBAR_MARGIN, SCROLLBAR_MIN_THUMB,
-    SCROLLBAR_WIDTH, ime_caret_rect, paint_terminal,
+    SCROLLBAR_WIDTH, ime_caret_rect, ime_caret_rect_xy, paint_terminal,
 };
 pub use theme::{
     Rgb, TerminalTheme, TerminalThemeName, build_palette_256, contrast_ratio, ensure_contrast,
@@ -156,9 +161,11 @@ pub fn shell_integration_dir() -> Option<PathBuf> {
 /// Convenient glob import for everyday `cpui-ghostty` usage.
 pub mod prelude {
     pub use crate::{
-        CellMetrics, CompressionMode, CompressionResult, CursorStyle, DetectedLink,
-        DetectedLinkKind, FormatKind, GhosttyEngine, ImageLayerKind, MemoryUsage, MouseButton,
-        OptionAsAlt, ProgressState, Rgb, ScrollbarInfo, SemanticPromptKind, Terminal,
+        AutoscrollDirection, CellMetrics, CompressionMode, CompressionResult, CopyOnSelect,
+        CursorStyle, DetectedLink, DetectedLinkKind, DeviceAttributesConfig, FormatKind,
+        GestureGeometry, GesturePressOutcome, GhosttyEngine, GridAnchor, ImageLayerKind,
+        KeyBinding, KeyTrigger, KeyTriggerCode, MemoryUsage, MouseButton, OptionAsAlt,
+        ProgressState, Rgb, ScrollbarInfo, SemanticPromptKind, Terminal, TerminalAction,
         TerminalConfig, TerminalEvent, TerminalResponse, TerminalTheme, TerminalThemeName,
         ThemeSource, UnderlineKind, VtBuildInfo,
     };

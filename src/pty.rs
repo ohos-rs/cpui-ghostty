@@ -231,7 +231,27 @@ impl PtySession {
             })
             .map_err(|e| format!("failed to open PTY: {e}"))?;
 
+        let shell_plan = if config.shell_integration
+            && let Ok(resources) = ghostty_vt::shell_integration::resources_dir()
+        {
+            Some(compute_shell_integration(
+                &config.program,
+                &config.args,
+                &resources,
+                std::env::var("ZDOTDIR").ok().as_deref(),
+                std::env::var("ENV").ok().as_deref(),
+                std::env::var("XDG_DATA_DIRS").ok().as_deref(),
+            ))
+        } else {
+            None
+        };
+
         let mut cmd = CommandBuilder::new(&config.program);
+        if let Some(plan) = &shell_plan {
+            for arg in &plan.prepend_args {
+                cmd.arg(arg);
+            }
+        }
         for arg in &config.args {
             cmd.arg(arg);
         }
@@ -256,10 +276,10 @@ impl PtySession {
         } else {
             cmd.env("TERM", "xterm-256color");
         }
-        if config.shell_integration
-            && let Ok(resources) = ghostty_vt::shell_integration::resources_dir()
-        {
-            cmd.env("GHOSTTY_RESOURCES_DIR", resources);
+        if let Some(plan) = &shell_plan {
+            for (k, v) in &plan.env_vars {
+                cmd.env(k, v);
+            }
         }
         for (k, v) in &config.env {
             cmd.env(k, v);
@@ -496,5 +516,161 @@ impl PtySession {
 impl Drop for PtySession {
     fn drop(&mut self) {
         self.kill();
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ShellIntegrationPlan {
+    prepend_args: Vec<String>,
+    env_vars: Vec<(String, String)>,
+}
+
+fn compute_shell_integration(
+    program: &str,
+    args: &[String],
+    resources_dir: &std::path::Path,
+    cur_zdotdir: Option<&str>,
+    cur_env: Option<&str>,
+    cur_xdg_data_dirs: Option<&str>,
+) -> ShellIntegrationPlan {
+    let mut plan = ShellIntegrationPlan::default();
+    let res_str = resources_dir.to_string_lossy().into_owned();
+    plan.env_vars.push((String::from("GHOSTTY_RESOURCES_DIR"), res_str));
+    plan.env_vars.push((String::from("GHOSTTY_SHELL_FEATURES"), String::from("cursor,sudo,title")));
+
+    let skip_inject = args
+        .iter()
+        .any(|a| matches!(a.as_str(), "-c" | "-C" | "--command" | "--norc" | "--no-rcs" | "-f"));
+    if skip_inject {
+        return plan;
+    }
+
+    let basename = std::path::Path::new(program)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(program)
+        .trim_end_matches(".exe")
+        .to_ascii_lowercase();
+
+    let integration_root = resources_dir.join("shell-integration");
+    match basename.as_str() {
+        "zsh" => {
+            if let Some(prev) = cur_zdotdir.filter(|s| !s.is_empty()) {
+                plan.env_vars.push((String::from("GHOSTTY_ZSH_ZDOTDIR"), prev.to_owned()));
+            }
+            plan.env_vars.push((
+                String::from("ZDOTDIR"),
+                integration_root.join("zsh").to_string_lossy().into_owned(),
+            ));
+        }
+        "bash" => {
+            let has_custom =
+                args.iter().any(|a| matches!(a.as_str(), "--posix" | "--rcfile" | "--init-file"));
+            if !has_custom {
+                plan.prepend_args.push(String::from("--posix"));
+                if let Some(prev) = cur_env.filter(|s| !s.is_empty()) {
+                    plan.env_vars.push((String::from("GHOSTTY_BASH_ENV"), prev.to_owned()));
+                }
+                plan.env_vars.push((
+                    String::from("ENV"),
+                    integration_root
+                        .join("bash")
+                        .join("ghostty.bash")
+                        .to_string_lossy()
+                        .into_owned(),
+                ));
+                plan.env_vars.push((String::from("GHOSTTY_BASH_INJECT"), String::from("1")));
+            }
+        }
+        "fish" => {
+            let xdg_entry = integration_root.to_string_lossy().into_owned();
+            plan.env_vars
+                .push((String::from("GHOSTTY_SHELL_INTEGRATION_XDG_DIR"), xdg_entry.clone()));
+            let merged = merge_xdg_data_dirs(&xdg_entry, cur_xdg_data_dirs);
+            plan.env_vars.push((String::from("XDG_DATA_DIRS"), merged));
+        }
+        "elvish" | "nu" | "nushell" => {
+            let xdg_entry = integration_root.to_string_lossy().into_owned();
+            let merged = merge_xdg_data_dirs(&xdg_entry, cur_xdg_data_dirs);
+            plan.env_vars.push((String::from("XDG_DATA_DIRS"), merged));
+        }
+        _ => {}
+    }
+
+    plan
+}
+
+fn merge_xdg_data_dirs(prefix: &str, existing: Option<&str>) -> String {
+    #[cfg(windows)]
+    const SEP: char = ';';
+    #[cfg(not(windows))]
+    const SEP: char = ':';
+
+    match existing.filter(|s| !s.is_empty()) {
+        Some(cur) if cur.split(SEP).any(|p| p == prefix) => cur.to_owned(),
+        Some(cur) => format!("{prefix}{SEP}{cur}"),
+        None => format!("{prefix}{SEP}/usr/local/share{SEP}/usr/share"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn shell_integration_injects_zsh_bash_fish_and_respects_noninteractive() {
+        let res = Path::new("/tmp/ghostty-res");
+
+        let zsh = compute_shell_integration(
+            "/bin/zsh",
+            &[String::from("-l")],
+            res,
+            Some("/home/u/.zsh"),
+            None,
+            None,
+        );
+        assert!(
+            zsh.env_vars
+                .iter()
+                .any(|(k, v)| k == "ZDOTDIR" && v.ends_with("shell-integration/zsh"))
+        );
+        assert!(
+            zsh.env_vars.iter().any(|(k, v)| k == "GHOSTTY_ZSH_ZDOTDIR" && v == "/home/u/.zsh")
+        );
+
+        let bash = compute_shell_integration(
+            "/bin/bash",
+            &[String::from("-l")],
+            res,
+            None,
+            Some("/tmp/env"),
+            None,
+        );
+        assert_eq!(bash.prepend_args, vec!["--posix"]);
+        assert!(bash.env_vars.iter().any(|(k, v)| k == "GHOSTTY_BASH_INJECT" && v == "1"));
+        assert!(bash.env_vars.iter().any(|(k, v)| k == "GHOSTTY_BASH_ENV" && v == "/tmp/env"));
+        assert!(bash.env_vars.iter().any(|(k, v)| k == "ENV" && v.ends_with("bash/ghostty.bash")));
+
+        let fish = compute_shell_integration("fish", &[], res, None, None, Some("/opt/share"));
+        assert!(
+            fish.env_vars.iter().any(|(k, v)| k == "GHOSTTY_SHELL_INTEGRATION_XDG_DIR"
+                && v.ends_with("shell-integration"))
+        );
+        assert!(fish.env_vars.iter().any(|(k, v)| k == "XDG_DATA_DIRS"
+            && v.starts_with("/tmp/ghostty-res/shell-integration:")
+            && v.ends_with(":/opt/share")));
+
+        // `-c` non-interactive invocation skips injection hooks.
+        let non_interactive = compute_shell_integration(
+            "/bin/zsh",
+            &[String::from("-c"), String::from("echo hi")],
+            res,
+            None,
+            None,
+            None,
+        );
+        assert!(!non_interactive.env_vars.iter().any(|(k, _)| k == "ZDOTDIR"));
+        assert!(non_interactive.env_vars.iter().any(|(k, _)| k == "GHOSTTY_RESOURCES_DIR"));
     }
 }

@@ -21,26 +21,29 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cpui::{
-    Color, CursorIcon, CustomOptions, Font, Frame, Rect, Response, Sizing, Ui, Waker,
+    Color, CursorIcon, CustomOptions, Font, Frame, Key, Rect, Response, Sizing, Ui, Waker,
     accesskit::Role,
 };
 
-use crate::config::{CursorStyle, TerminalConfig, ThemeSource};
+use crate::config::{CopyOnSelect, CursorStyle, TerminalConfig, ThemeSource};
 use crate::engine::{
-    CompressionMode, CompressionResult, DetectedLink, FormatKind, GhosttyEngine, MemoryUsage,
-    MouseButton, ProgressState, ScrollbarInfo, TerminalEvent, ViewportBuffer,
+    AutoscrollDirection, CompressionMode, CompressionResult, DetectedLink, DeviceAttributesConfig,
+    FormatKind, GestureGeometry, GhosttyEngine, GridAnchor, MemoryUsage, MouseButton,
+    ProgressState, ScrollbarInfo, TerminalEvent, ViewportBuffer,
 };
-use crate::input::{LocalAction, TERMINAL_KEYS, pointer_vt_mods, translate_frame_input};
+use crate::input::{
+    LocalAction, TERMINAL_KEYS, pointer_vt_mods, translate_frame_input_with_keybinds,
+};
 use crate::render::{
-    CellMetrics, PaintOverlay, PaintScratch, SCROLLBAR_MARGIN, ime_caret_rect, paint_terminal,
+    CellMetrics, PaintOverlay, PaintScratch, SCROLLBAR_MARGIN, ime_caret_rect_xy, paint_terminal,
 };
 use crate::theme::{TerminalTheme, TerminalThemeName};
 
 #[cfg(feature = "pty")]
 use crate::pty::{PtyConfig, PtySession};
 
-/// Double/triple click detection window.
-const MULTI_CLICK_MS: u64 = 500;
+/// Drag-selection edge autoscroll tick interval in milliseconds.
+const AUTOSCROLL_INTERVAL_MS: u64 = 35;
 /// Logical pixels per discrete mouse wheel notch in CPUI (`LINE_SCROLL` in `cpui/src/app/view.rs`).
 const WHEEL_NOTCH_PX: f32 = 40.0;
 
@@ -193,20 +196,11 @@ impl BlinkScheduler {
     }
 }
 
-/// Pointer drag selection granularity.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum DragMode {
-    #[default]
-    Char,
-    Rectangle,
-    Word,
-    Line,
-}
-
 /// First-class Ghostty terminal component for [`cpui`].
 pub struct Terminal {
     tag: u32,
     config: TerminalConfig,
+    base_font_size: f32,
     engine: GhosttyEngine,
     #[cfg(feature = "pty")]
     pty: Option<PtySession>,
@@ -224,6 +218,7 @@ pub struct Terminal {
     config_revision: u64,
     was_focused: bool,
     reclaim_tab_focus: bool,
+    reclaim_terminal_focus: bool,
     /// Cursor blink phase anchored to the last input/focus event.
     blink_epoch_ms: u64,
     cursor_blink_on: bool,
@@ -232,16 +227,18 @@ pub struct Terminal {
     preedit: String,
     preedit_cursor: Option<(usize, usize)>,
     preedit_rev: u64,
-    /// Pointer & selection tracking.
-    drag_anchor: Option<(u16, u16)>,
-    drag_mode: DragMode,
-    last_drag_cell: Option<(u16, u16)>,
+    /// Native selection gesture & edge autoscroll tracking.
+    drag_active: bool,
+    drag_rect: bool,
+    press_click_count: u8,
+    press_cell: Option<(u16, u16)>,
+    last_drag_pos: Option<(f32, f32)>,
+    autoscroll_dir: AutoscrollDirection,
+    last_autoscroll_ms: u64,
     last_motion_cell: Option<(u16, u16)>,
-    click_count: u8,
-    last_click_ms: u64,
-    last_click_cell: Option<(u16, u16)>,
-    /// Fractional wheel scroll accumulator in logical pixels.
+    /// Fractional wheel scroll accumulators in logical pixels.
     scroll_accum_px: f32,
+    scroll_accum_x_px: f32,
     /// Overlay scrollbar drag state (`grab_offset_y`).
     scrollbar_drag_grab: Option<f32>,
     scrollbar_hovered: bool,
@@ -249,6 +246,23 @@ pub struct Terminal {
     hovered_link: Option<DetectedLink>,
     hovered_link_key: Option<(u16, u16, u64)>,
     hovered_link_rev: u64,
+    /// Visual bell flash state (0 when inactive).
+    visual_bell_until_ms: u64,
+    visual_bell_alpha: f32,
+    visual_bell_bucket: u8,
+    /// Mouse-hide-while-typing and file-hover states.
+    mouse_hidden_for_typing: bool,
+    last_pointer_pos: Option<(f32, f32)>,
+    last_rect: Rect,
+    file_hover: bool,
+    /// Built-in floating search bar state (zero UI cost when `search_open == false`).
+    search_open: bool,
+    search_query: String,
+    search_last_applied: String,
+    search_matches: (usize, Option<usize>),
+    search_focus_requested: bool,
+    /// Cell right-clicked for the built-in context menu.
+    context_menu_cell: Option<(u16, u16)>,
     /// Tracks whether `App::paint` measured metrics differing from the estimate on frame 1.
     metrics_changed_in_paint: bool,
 }
@@ -257,12 +271,14 @@ impl Terminal {
     /// Creates a headless Ghostty terminal with no attached PTY (feed bytes with [`Self::feed`],
     /// read encoded user input from [`TerminalResponse::outbound`]).
     pub fn new(config: TerminalConfig) -> Self {
+        let base_font_size = config.font_size;
         let initial_theme = resolve_initial_theme(&config);
         let metrics = CellMetrics::estimate(&config);
         let engine = GhosttyEngine::new(&config, initial_theme);
         Self {
             tag: 0,
             config,
+            base_font_size,
             engine,
             #[cfg(feature = "pty")]
             pty: None,
@@ -279,25 +295,41 @@ impl Terminal {
             config_revision: 1,
             was_focused: false,
             reclaim_tab_focus: false,
+            reclaim_terminal_focus: false,
             blink_epoch_ms: 0,
             cursor_blink_on: true,
             blink_target: None,
             preedit: String::new(),
             preedit_cursor: None,
             preedit_rev: 0,
-            drag_anchor: None,
-            drag_mode: DragMode::Char,
-            last_drag_cell: None,
+            drag_active: false,
+            drag_rect: false,
+            press_click_count: 0,
+            press_cell: None,
+            last_drag_pos: None,
+            autoscroll_dir: AutoscrollDirection::None,
+            last_autoscroll_ms: 0,
             last_motion_cell: None,
-            click_count: 0,
-            last_click_ms: 0,
-            last_click_cell: None,
             scroll_accum_px: 0.0,
+            scroll_accum_x_px: 0.0,
             scrollbar_drag_grab: None,
             scrollbar_hovered: false,
             hovered_link: None,
             hovered_link_key: None,
             hovered_link_rev: 0,
+            visual_bell_until_ms: 0,
+            visual_bell_alpha: 0.0,
+            visual_bell_bucket: 0,
+            mouse_hidden_for_typing: false,
+            last_pointer_pos: None,
+            last_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+            file_hover: false,
+            search_open: false,
+            search_query: String::new(),
+            search_last_applied: String::new(),
+            search_matches: (0, None),
+            search_focus_requested: false,
+            context_menu_cell: None,
             metrics_changed_in_paint: false,
         }
     }
@@ -461,10 +493,11 @@ impl Terminal {
 
     /// Hot-reloads Ghostty `key = value` configuration overrides onto this live terminal
     /// (updating theme, font size/line-height, cursor style/blink, contrast, clipboard policy,
-    /// Option-as-Alt, and Kitty storage limit immediately).
+    /// word boundaries, Option-as-Alt, keybinds, and Kitty storage limit immediately).
     pub fn apply_ghostty_config_str(&mut self, input: &str) {
         let prev_font = (self.config.font_size, self.config.line_height);
         self.config.apply_ghostty_str(input);
+        self.base_font_size = self.config.font_size;
         if (self.config.font_size - prev_font.0).abs() > 0.01
             || (self.config.line_height - prev_font.1).abs() > 0.01
         {
@@ -474,6 +507,14 @@ impl Terminal {
         self.engine.set_clipboard_write_allowed(self.config.clipboard_write_allowed);
         self.engine.set_clipboard_read_allowed(self.config.clipboard_read_allowed);
         self.engine.set_option_as_alt(self.config.option_as_alt);
+        self.engine.set_word_boundary_chars(self.config.selection_word_chars.as_deref());
+        self.engine.set_xtversion(self.config.xtversion.clone());
+        let _ = self.engine.set_terminfo_name(self.config.terminfo_name.as_deref());
+        let _ = self.engine.set_glyph_protocol_enabled(self.config.glyph_protocol_enabled);
+        let _ = self.engine.set_render_overscan(
+            self.config.render_overscan_rows,
+            self.config.render_overscan_rows,
+        );
         #[cfg(feature = "kitty-graphics")]
         self.engine.set_kitty_storage_limit(self.config.kitty_storage_limit_bytes);
 
@@ -550,6 +591,121 @@ impl Terminal {
     /// Scrolls the viewport by `delta` rows (negative up into scrollback, positive down).
     pub fn scroll_lines(&mut self, delta: i32) {
         self.engine.scroll_lines(delta);
+    }
+
+    /// Opens the built-in floating search bar and focuses its input box on the next frame.
+    pub fn open_search(&mut self) {
+        self.search_open = true;
+        self.search_focus_requested = true;
+    }
+
+    /// Closes the built-in floating search bar and clears search highlights.
+    pub fn close_search(&mut self) {
+        if self.search_open {
+            self.search_open = false;
+            self.search_focus_requested = false;
+            self.search_last_applied.clear();
+            self.search_matches = (0, None);
+            self.engine.clear_search();
+            self.reclaim_terminal_focus = true;
+        }
+    }
+
+    /// Returns `true` when the built-in floating search bar is currently visible.
+    #[inline]
+    pub const fn is_search_open(&self) -> bool {
+        self.search_open
+    }
+
+    /// Replies to an OSC 52 `?` clipboard read query by encoding `text` for `location` (e.g.
+    /// `"c"` or `"p"`) and writing the OSC 52 response straight to the PTY / outbound queue.
+    pub fn reply_clipboard_read(&mut self, location: &str, text: &str) {
+        let reply = self.engine.encode_clipboard_read_reply_for(location, text);
+        self.pending_outbound.extend_from_slice(&reply);
+        #[cfg(feature = "pty")]
+        if let Some(pty) = self.pty.as_ref() {
+            pty.write(&reply);
+        }
+    }
+
+    /// Feeds VT bytes until the parser reaches a clean ground boundary, returning the consumed
+    /// byte count if an early ground boundary was hit (`None` if all bytes were consumed).
+    pub fn feed_until_ground(&mut self, bytes: &[u8]) -> Option<usize> {
+        if bytes.is_empty() {
+            return None;
+        }
+        let ev_start = self.pending_events.len();
+        let stopped = self.engine.feed_until_ground(bytes, &mut self.pending_events);
+        for ev in &self.pending_events[ev_start..] {
+            if let TerminalEvent::PtyWrite(reply) = ev {
+                self.pending_outbound.extend_from_slice(reply);
+                #[cfg(feature = "pty")]
+                if let Some(pty) = self.pty.as_ref() {
+                    pty.write(reply);
+                }
+            }
+        }
+        let _ = self.engine.sync_viewport();
+        stopped
+    }
+
+    /// Configures off-viewport overscan rows tracked by `libghostty-vt`'s `RenderState`.
+    pub fn set_render_overscan(&mut self, top: u16, bottom: u16) -> bool {
+        self.config.render_overscan_rows = top.max(bottom);
+        self.engine.set_render_overscan(top, bottom)
+    }
+
+    /// Configures custom DA1/DA2/DA3 device attributes (`None` restores `libghostty-vt` defaults).
+    pub fn set_device_attributes(&mut self, attrs: Option<DeviceAttributesConfig>) {
+        self.engine.set_device_attributes(attrs);
+    }
+
+    /// Configures the `XTVERSION` (`CSI > q`) response string (`None` restores the crate default).
+    pub fn set_xtversion(&mut self, version: Option<String>) {
+        self.config.xtversion = version.clone();
+        self.engine.set_xtversion(version);
+    }
+
+    /// Configures the terminfo name used for `XTGETTCAP` queries.
+    pub fn set_terminfo_name(&mut self, name: Option<&str>) -> bool {
+        self.config.terminfo_name = name.map(ToOwned::to_owned);
+        self.engine.set_terminfo_name(name)
+    }
+
+    /// Enables or disables `libghostty-vt`'s custom glyph protocol.
+    pub fn set_glyph_protocol_enabled(&mut self, enabled: bool) -> bool {
+        self.config.glyph_protocol_enabled = enabled;
+        self.engine.set_glyph_protocol_enabled(enabled)
+    }
+
+    /// Sets the default reset state of an arbitrary DEC private mode number (`CSI ? <mode>`).
+    pub fn set_dec_mode_default(&mut self, mode: u16, value: bool) -> bool {
+        self.engine.set_dec_mode_default(mode, value)
+    }
+
+    /// Creates a scrollback- and reflow-stable [`GridAnchor`] tracking viewport cell `(col, row)`.
+    pub fn track_viewport_cell(&self, col: u16, row: u16) -> Option<GridAnchor> {
+        self.engine.track_viewport_cell(col, row)
+    }
+
+    /// Resolves a tracked [`GridAnchor`] back to its current 0-based viewport `(col, row)`.
+    pub fn resolve_anchor_viewport(&self, anchor: &GridAnchor) -> Option<(u16, u16)> {
+        self.engine.resolve_anchor_viewport(anchor)
+    }
+
+    /// Resolves a tracked [`GridAnchor`] back to its absolute 0-based screen `(col, row)`.
+    pub fn resolve_anchor_screen(&self, anchor: &GridAnchor) -> Option<(u16, usize)> {
+        self.engine.resolve_anchor_screen(anchor)
+    }
+
+    /// Extends the active selection to viewport cell `(col, row)` (as on `Shift+Click`).
+    pub fn extend_selection_to(&mut self, col: u16, row: u16) -> bool {
+        self.engine.extend_selection_to(col, row)
+    }
+
+    /// Scrolls the viewport to the oldest retained line in scrollback.
+    pub fn scroll_to_top(&mut self) {
+        self.engine.scroll_to_top();
     }
 
     /// Pins the viewport back to the live bottom.
@@ -819,13 +975,22 @@ impl Terminal {
             }
         }
 
-        // Update blink phase (zero allocations).
+        // Update blink phase and visual bell decay (zero allocations).
         self.update_blink_phase(now_ms);
+        if self.config.visual_bell
+            && self.frame_events.iter().any(|e| matches!(e, TerminalEvent::Bell))
+        {
+            self.visual_bell_until_ms =
+                now_ms.saturating_add(self.config.visual_bell_duration_ms.max(40));
+        }
+        let bell_rem_ms = self.update_visual_bell(now_ms);
 
+        let (pad_x, pad_y) = self.config.effective_padding();
         let ime_caret = if allow_ime {
-            ime_caret_rect(
+            ime_caret_rect_xy(
                 self.engine.viewport(),
-                self.config.padding,
+                pad_x,
+                pad_y,
                 self.metrics,
                 &self.preedit,
                 self.preedit_cursor.map(|(s, e)| s..e),
@@ -834,20 +999,33 @@ impl Terminal {
             None
         };
 
+        // Update file-hover state before `paint_revision` so drop highlights render with zero
+        // frame latency when dragging files over the terminal.
+        {
+            let input = ui.input();
+            self.file_hover = input.file_hover
+                && input.pointer.is_some_and(|(px, py)| self.last_rect.contains(px, py));
+        }
+
         let paint_rev = self.paint_revision();
         let font_kind = self.config.font_kind;
         let font_size = self.config.font_size;
         let metrics_measured = self.metrics.measured;
+        let is_opaque = self.config.background_opacity >= 0.999;
         let mut measured_cell_w = 0.0f32;
+        let mut search_bar_action: Option<SearchBarAction> = None;
+        let search_visible = self.search_open && self.config.built_in_search_bar;
+        let search_focus_req = self.search_focus_requested;
+        self.search_focus_requested = false;
 
-        // 5. Place stacked Custom (direct Frame painter) + zero-command Canvas (focus/IME/AccessKit).
+        // 5. Place stacked Custom (direct Frame painter) + zero-command Canvas (focus/IME/AccessKit)
+        //    + optional floating search bar (zero UI cost when closed).
         let response = ui.stack().w(width).h(height).children(|ui| {
-            ui.custom(
-                self.tag,
-                Sizing::FILL,
-                Sizing::FILL,
-                CustomOptions::new().opaque().revision(paint_rev),
-            );
+            let mut opts = CustomOptions::new().revision(paint_rev);
+            if is_opaque {
+                opts = opts.opaque();
+            }
+            ui.custom(self.tag, Sizing::FILL, Sizing::FILL, opts);
             let mut canvas = ui
                 .canvas(Sizing::FILL, Sizing::FILL)
                 .keys(TERMINAL_KEYS)
@@ -856,24 +1034,81 @@ impl Terminal {
             if allow_ime {
                 canvas = canvas.ime();
             }
-            canvas.paint(|p| {
+            let canvas_resp = canvas.paint(|p| {
                 if !metrics_measured {
                     measured_cell_w = p.measure(Font::new(font_kind, font_size), "0");
                 }
                 if let Some(caret) = ime_caret {
                     p.ime_caret(caret);
                 }
-            })
+            });
+            if search_visible {
+                search_bar_action = self.show_search_bar(ui, search_focus_req);
+            }
+            canvas_resp
         });
+
+        // Apply floating search bar interactions (live query, Prev/Next, Escape/Close).
+        if search_visible {
+            if self.search_query != self.search_last_applied {
+                self.search_last_applied.clear();
+                self.search_last_applied.push_str(&self.search_query);
+                self.search_matches = self.engine.search(&self.search_query);
+            }
+            if let Some(act) = search_bar_action {
+                match act {
+                    SearchBarAction::Next => {
+                        let idx = self.engine.find_next();
+                        self.search_matches.1 = idx;
+                    }
+                    SearchBarAction::Prev => {
+                        let idx = self.engine.find_prev();
+                        self.search_matches.1 = idx;
+                    }
+                    SearchBarAction::Close => {
+                        self.close_search();
+                    }
+                }
+            }
+        }
+
+        // Built-in right-click context menu (zero allocations when closed; bypassed when TUI mouse
+        // tracking is active unless Shift is held).
+        if self.config.built_in_context_menu
+            && (!self.engine.is_mouse_tracking() || ui.input().shift)
+        {
+            if ui.input().secondary
+                && response.hovered()
+                && let Some(pos) = ui.input().pointer
+            {
+                self.context_menu_cell = Some(self.metrics.cell_at_xy(
+                    response.rect(),
+                    pad_x,
+                    pad_y,
+                    self.engine.cols(),
+                    self.engine.rows(),
+                    pos,
+                ));
+            }
+            self.show_context_menu(ui, &response);
+        }
+
+        // Track file-drag hover indicator against current frame bounds.
+        self.last_rect = response.rect();
+        let now_file_hover = ui.input().file_hover && response.hovered();
+        if self.file_hover != now_file_hover {
+            self.file_hover = now_file_hover;
+        }
 
         // Update estimated cell width on frame 1 before `App::paint` provides full Metrics.
         if !metrics_measured && measured_cell_w > 0.5 {
             self.metrics.cell_width = measured_cell_w;
         }
 
-        // Reclaim focus on Pass 2 if Tab was captured inside the terminal on Pass 1.
-        if self.reclaim_tab_focus {
+        // Reclaim focus on Pass 2 if Tab was captured or search bar was just closed.
+        if self.reclaim_tab_focus || self.reclaim_terminal_focus {
             self.reclaim_tab_focus = false;
+            self.reclaim_terminal_focus = false;
             ui.focus(&response);
         }
 
@@ -886,7 +1121,7 @@ impl Terminal {
         // 6. Auto-resize grid when widget bounds change (and drain DEC 2048 in-band resize reports).
         let rect = response.rect();
         if rect.w > 1.0 && rect.h > 1.0 {
-            let (target_cols, target_rows) = self.metrics.grid_size(rect, self.config.padding);
+            let (target_cols, target_rows) = self.metrics.grid_size_xy(rect, pad_x, pad_y);
             let cell_w_px = (self.metrics.cell_width * self.metrics.scale).round().max(1.0) as u32;
             let cell_h_px = (self.metrics.line_height * self.metrics.scale).round().max(1.0) as u32;
             if self.engine.resize(target_cols, target_rows, cell_w_px, cell_h_px) {
@@ -924,7 +1159,8 @@ impl Terminal {
             self.preedit_rev = self.preedit_rev.wrapping_add(1);
         }
 
-        // 9. Handle pointer, selection, scrollbar drag, wheel scrolling, and Cmd/Ctrl+click links.
+        // 9. Handle pointer, native selection gesture + autoscroll, scrollbar drag, horizontal/vertical
+        //    wheel scrolling, cursor-click-to-move, and Cmd/Ctrl+click links.
         let link_clicked = self.handle_pointer(ui, &response, now_ms);
 
         // 10. Re-sync viewport if input/resize/scroll mutated terminal state.
@@ -940,8 +1176,19 @@ impl Terminal {
             let _ = self.engine.compress_incremental_if_needed();
         }
 
-        // 11. Schedule unified low-overhead wakeup for blink, DEC 2026 timeout, or Kitty animations.
-        self.sync_wake_timer(ui, focused, hold_rem_ms, kitty_anim_rem_ms);
+        // 11. Schedule unified low-overhead wakeup for blink, DEC 2026 timeout, Kitty animations,
+        //     drag autoscroll, or visual bell decay.
+        let autoscroll_rem_ms = (self.drag_active
+            && self.autoscroll_dir != AutoscrollDirection::None)
+            .then_some(AUTOSCROLL_INTERVAL_MS);
+        self.sync_wake_timer(
+            ui,
+            focused,
+            hold_rem_ms,
+            kitty_anim_rem_ms,
+            autoscroll_rem_ms,
+            bell_rem_ms,
+        );
 
         // 12. Apply clipboard writes from OSC 52 automatically through CPUI.
         let mut title_changed: Option<&str> = None;
@@ -1012,6 +1259,8 @@ impl Terminal {
             preedit_cursor: self.preedit_cursor,
             scrollbar_hovered: self.scrollbar_hovered,
             scrollbar_dragging: self.scrollbar_drag_grab.is_some(),
+            visual_bell_alpha: self.visual_bell_alpha,
+            file_hover: self.file_hover,
         };
         let measured = paint_terminal(
             &self.engine,
@@ -1028,7 +1277,8 @@ impl Terminal {
             || (prev.line_height - measured.line_height).abs() > 0.05
             || (prev.scale - measured.scale).abs() > 0.01
         {
-            let (new_cols, new_rows) = measured.grid_size(rect, self.config.padding);
+            let (pad_x, pad_y) = self.config.effective_padding();
+            let (new_cols, new_rows) = measured.grid_size_xy(rect, pad_x, pad_y);
             if new_cols != self.engine.cols() || new_rows != self.engine.rows() {
                 self.metrics_changed_in_paint = true;
             }
@@ -1068,7 +1318,132 @@ impl Terminal {
         self.hovered_link_rev.hash(&mut h);
         self.scrollbar_hovered.hash(&mut h);
         self.scrollbar_drag_grab.is_some().hash(&mut h);
+        self.visual_bell_bucket.hash(&mut h);
+        self.file_hover.hash(&mut h);
         h.finish()
+    }
+
+    fn show_search_bar(&mut self, ui: &mut Ui<'_>, autofocus: bool) -> Option<SearchBarAction> {
+        let mut action = None;
+        let matches = self.search_matches;
+        ui.row().w_fill().p(8.0).justify_end().items_start().children(|ui| {
+            ui.row()
+                .bg_surface()
+                .bordered()
+                .rounded_md()
+                .shadow_sm()
+                .px(8.0)
+                .py(4.0)
+                .gap(4.0)
+                .items_center()
+                .children(|ui| {
+                    let mut input_el = ui
+                        .text_input(&mut self.search_query)
+                        .small()
+                        .w(180.0)
+                        .placeholder("Find...");
+                    if autofocus {
+                        input_el = input_el.autofocus();
+                    }
+                    let resp = input_el.response();
+                    if resp.focused() {
+                        if ui.key_pressed(Key::Escape) {
+                            action = Some(SearchBarAction::Close);
+                        } else if ui.key_pressed(Key::Enter) {
+                            action = Some(if ui.input().shift {
+                                SearchBarAction::Prev
+                            } else {
+                                SearchBarAction::Next
+                            });
+                        }
+                    }
+                    let badge = match (matches.0, matches.1) {
+                        (0, _) => String::from("0"),
+                        (total, Some(idx)) => format!("{}/{total}", idx + 1),
+                        (total, None) => format!("0/{total}"),
+                    };
+                    ui.text(badge);
+                    if ui.button("▲").ghost().small().clicked() {
+                        action = Some(SearchBarAction::Prev);
+                    }
+                    if ui.button("▼").ghost().small().clicked() {
+                        action = Some(SearchBarAction::Next);
+                    }
+                    if ui.button("×").ghost().small().clicked() {
+                        action = Some(SearchBarAction::Close);
+                    }
+                });
+        });
+        action
+    }
+
+    fn show_context_menu(&mut self, ui: &mut Ui<'_>, response: &Response) {
+        let has_sel = self.engine.has_selection();
+        let output_cell = self.context_menu_cell.filter(|&(c, r)| self.engine.has_output_at(c, r));
+        let chosen = ui.context_menu(response).children(|ui| {
+            if has_sel {
+                if ui.menu_item("Copy").clicked() {
+                    return Some(ContextAction::Copy);
+                }
+                if ui.menu_item("Copy as HTML").clicked() {
+                    return Some(ContextAction::CopyHtml);
+                }
+                if ui.menu_item("Copy as ANSI").clicked() {
+                    return Some(ContextAction::CopyVt);
+                }
+                ui.menu_separator();
+            }
+            if let Some((c, r)) = output_cell
+                && ui.menu_item("Select Command Output").clicked()
+            {
+                return Some(ContextAction::SelectOutput(c, r));
+            }
+            if ui.menu_item("Select All").clicked() {
+                return Some(ContextAction::SelectAll);
+            }
+            if self.config.built_in_search_bar && ui.menu_item("Find…").clicked() {
+                return Some(ContextAction::OpenSearch);
+            }
+            ui.menu_separator();
+            if ui.menu_item("Clear Scrollback").clicked() {
+                return Some(ContextAction::ClearScrollback);
+            }
+            if ui.menu_item("Reset Terminal").danger().clicked() {
+                return Some(ContextAction::Reset);
+            }
+            None
+        });
+        if let Some(Some(act)) = chosen {
+            match act {
+                ContextAction::Copy => {
+                    if let Some(text) = self.engine.selection_text() {
+                        ui.copy_text(text);
+                    }
+                }
+                ContextAction::CopyHtml => {
+                    if let Some(html) = self.engine.format_selection(FormatKind::Html, true) {
+                        ui.copy_text(html);
+                    }
+                }
+                ContextAction::CopyVt => {
+                    if let Some(vt) = self.engine.format_selection(FormatKind::Vt, true) {
+                        ui.copy_text(vt);
+                    }
+                }
+                ContextAction::SelectOutput(c, r) => {
+                    if self.engine.select_output(c, r)
+                        && self.config.copy_on_select != CopyOnSelect::False
+                        && let Some(text) = self.engine.selection_text()
+                    {
+                        ui.copy_text(text);
+                    }
+                }
+                ContextAction::SelectAll => self.engine.select_all(),
+                ContextAction::OpenSearch => self.open_search(),
+                ContextAction::ClearScrollback => self.engine.clear_scrollback(),
+                ContextAction::Reset => self.engine.reset(),
+            }
+        }
     }
 
     fn sync_theme_from_ui(&mut self, ui: &Ui<'_>) {
@@ -1187,11 +1562,12 @@ impl Terminal {
 
         let has_sel = self.engine.has_selection();
         let start = self.outbound.len();
-        let outcome = translate_frame_input(
+        let outcome = translate_frame_input_with_keybinds(
             &mut self.engine,
             input,
             self.config.capture_tab,
             has_sel,
+            &self.config.keybinds,
             &mut self.outbound,
         );
 
@@ -1206,11 +1582,55 @@ impl Terminal {
                         ui.copy_text(text);
                     }
                 }
+                LocalAction::CopyHtml => {
+                    if let Some(html) = self.engine.format_selection(FormatKind::Html, true) {
+                        ui.copy_text(html);
+                    }
+                }
+                LocalAction::CopyVt => {
+                    if let Some(vt) = self.engine.format_selection(FormatKind::Vt, true) {
+                        ui.copy_text(vt);
+                    }
+                }
                 LocalAction::SelectAll => self.engine.select_all(),
                 LocalAction::ClearScrollback => self.engine.clear_scrollback(),
+                LocalAction::Reset => self.engine.reset(),
                 LocalAction::ScrollPage(dir) => {
                     let page = i32::from(self.engine.rows().saturating_sub(1).max(1));
                     self.engine.scroll_lines(dir * page);
+                }
+                LocalAction::ScrollToTop => self.engine.scroll_to_top(),
+                LocalAction::ScrollToBottom => self.engine.scroll_to_bottom(),
+                LocalAction::IncreaseFontSize(delta) => {
+                    self.set_font_size(self.config.font_size + delta);
+                }
+                LocalAction::DecreaseFontSize(delta) => {
+                    self.set_font_size(self.config.font_size - delta);
+                }
+                LocalAction::ResetFontSize => {
+                    self.set_font_size(self.base_font_size);
+                }
+                LocalAction::JumpToPrompt(dir) => {
+                    if dir < 0 {
+                        let _ = self.engine.jump_to_prev_prompt();
+                    } else {
+                        let _ = self.engine.jump_to_next_prompt();
+                    }
+                }
+                LocalAction::ToggleSearch => {
+                    if self.config.built_in_search_bar {
+                        if self.search_open {
+                            self.close_search();
+                        } else {
+                            self.open_search();
+                        }
+                    }
+                }
+                LocalAction::SearchNext => {
+                    self.search_matches.1 = self.engine.find_next();
+                }
+                LocalAction::SearchPrev => {
+                    self.search_matches.1 = self.engine.find_prev();
                 }
             }
         }
@@ -1222,6 +1642,9 @@ impl Terminal {
         if outcome.wrote_bytes {
             self.blink_epoch_ms = now_ms;
             self.cursor_blink_on = true;
+            if self.config.mouse_hide_while_typing {
+                self.mouse_hidden_for_typing = true;
+            }
             if self.config.scroll_to_bottom_on_input {
                 self.engine.scroll_to_bottom();
             }
@@ -1249,7 +1672,15 @@ impl Terminal {
         let down = input.down;
         let secondary = input.secondary;
         let scroll_y = input.scroll;
+        let scroll_x = input.scroll_x;
         let vt_mods = pointer_vt_mods(input);
+        let (pad_x, pad_y) = self.config.effective_padding();
+
+        // Unhide cursor hint as soon as the pointer actually moves.
+        if pointer != self.last_pointer_pos {
+            self.last_pointer_pos = pointer;
+            self.mouse_hidden_for_typing = false;
+        }
 
         let sb = self.engine.scrollbar();
         let thumb = self
@@ -1291,7 +1722,7 @@ impl Terminal {
             return None;
         }
 
-        // 2. Wheel / trackpad scroll while hovered.
+        // 2. Vertical & horizontal wheel / trackpad scroll while hovered.
         if response.hovered() && scroll_y != 0.0 {
             self.scroll_accum_px += scroll_y;
             let px_per_line =
@@ -1302,7 +1733,7 @@ impl Terminal {
                 if self.engine.is_mouse_tracking() && !shift {
                     let button =
                         if lines < 0 { MouseButton::WheelUp } else { MouseButton::WheelDown };
-                    let (gx, gy) = pointer_grid_px(pointer, rect, self.config.padding);
+                    let (gx, gy) = pointer_grid_px_xy(pointer, rect, pad_x, pad_y);
                     let (cw, ch) = cell_px_dims(self.metrics);
                     let start = self.outbound.len();
                     for _ in 0..lines.unsigned_abs().min(10) {
@@ -1336,15 +1767,43 @@ impl Terminal {
             }
         }
 
+        if response.hovered() && scroll_x != 0.0 && self.engine.is_mouse_tracking() && !shift {
+            self.scroll_accum_x_px += scroll_x;
+            let px_per_step =
+                (WHEEL_NOTCH_PX / self.config.scroll_lines_per_notch.max(0.5)).max(1.0);
+            let steps = (self.scroll_accum_x_px / px_per_step).trunc() as i32;
+            if steps != 0 {
+                self.scroll_accum_x_px -= steps as f32 * px_per_step;
+                let button =
+                    if steps < 0 { MouseButton::WheelLeft } else { MouseButton::WheelRight };
+                let (gx, gy) = pointer_grid_px_xy(pointer, rect, pad_x, pad_y);
+                let (cw, ch) = cell_px_dims(self.metrics);
+                let start = self.outbound.len();
+                for _ in 0..steps.unsigned_abs().min(10) {
+                    self.engine.encode_mouse_button(
+                        button,
+                        true,
+                        gx,
+                        gy,
+                        cw,
+                        ch,
+                        vt_mods,
+                        &mut self.outbound,
+                    );
+                }
+                self.flush_outbound_range(start);
+            }
+        }
+
         let cols = self.engine.cols();
         let rows = self.engine.rows();
-        let cell = pointer.map(|p| self.metrics.cell_at(rect, self.config.padding, cols, rows, p));
+        let cell = pointer.map(|p| self.metrics.cell_at_xy(rect, pad_x, pad_y, cols, rows, p));
 
         // 3. Mouse tracking protocol forwarding (Shift bypasses to allow local text selection).
         let mouse_reporting = self.engine.is_mouse_tracking() && !shift;
         if mouse_reporting {
             self.clear_hovered_link();
-            let (gx, gy) = pointer_grid_px(pointer, rect, self.config.padding);
+            let (gx, gy) = pointer_grid_px_xy(pointer, rect, pad_x, pad_y);
             let (cw, ch) = cell_px_dims(self.metrics);
             let start = self.outbound.len();
 
@@ -1411,7 +1870,7 @@ impl Terminal {
             self.clear_hovered_link();
         }
 
-        if response.hovered() {
+        if response.hovered() && !self.mouse_hidden_for_typing {
             if self.hovered_link.is_some() {
                 ui.set_cursor(CursorIcon::Pointer);
             } else if !over_thumb {
@@ -1419,63 +1878,138 @@ impl Terminal {
             }
         }
 
-        // 5. Local pointer selection & Cmd/Ctrl+click link activation.
+        // 5. Native `libghostty-vt` selection gesture, Shift+Click extension, drag autoscroll,
+        //    copy-on-select, cursor-click-to-move, and Cmd/Ctrl+click link activation.
+        let gesture_geom = GestureGeometry {
+            columns: u32::from(cols.max(1)),
+            cell_width: self.metrics.cell_width.round().max(1.0) as u32,
+            padding_left: pad_x.round().max(0.0) as u32,
+            screen_height: rect.h.round().max(1.0) as u32,
+        };
+
         if pressed
             && response.hovered()
-            && let Some((c, r)) = cell
+            && let (Some((c, r)), Some((px, py))) = (cell, pointer)
         {
             if command && let Some(link) = self.engine.detect_link_at(c, r) {
                 clicked_link = Some(link);
-                self.drag_anchor = None;
+                self.drag_active = false;
+                self.autoscroll_dir = AutoscrollDirection::None;
                 return clicked_link;
             }
 
-            let is_repeat = self.last_click_cell == Some((c, r))
-                && now_ms.saturating_sub(self.last_click_ms) <= MULTI_CLICK_MS;
-            self.click_count =
-                if is_repeat { self.click_count.saturating_add(1).min(3) } else { 1 };
-            self.last_click_ms = now_ms;
-            self.last_click_cell = Some((c, r));
+            if shift && !command {
+                if self.engine.extend_selection_to(c, r)
+                    && self.config.copy_on_select != CopyOnSelect::False
+                    && let Some(text) = self.engine.selection_text()
+                {
+                    ui.copy_text(text);
+                }
+                self.drag_active = false;
+                self.autoscroll_dir = AutoscrollDirection::None;
+                return None;
+            }
 
-            match self.click_count {
-                2 => {
-                    self.engine.select_word(c, r);
-                    self.drag_anchor = Some((c, r));
-                    self.drag_mode = DragMode::Word;
-                    self.last_drag_cell = Some((c, r));
-                }
-                3 => {
-                    self.engine.select_line_at(c, r);
-                    self.drag_anchor = Some((c, r));
-                    self.drag_mode = DragMode::Line;
-                    self.last_drag_cell = Some((c, r));
-                }
-                _ => {
-                    self.engine.clear_selection();
-                    self.drag_anchor = Some((c, r));
-                    self.drag_mode = if command { DragMode::Rectangle } else { DragMode::Char };
-                    self.last_drag_cell = Some((c, r));
-                }
+            let sx = f64::from(px - rect.x);
+            let sy = f64::from(py - rect.y);
+            let outcome = self.engine.gesture_press(sx, sy, c, r, now_ms);
+            self.drag_active = true;
+            self.drag_rect = command;
+            self.press_click_count = outcome.click_count;
+            self.press_cell = Some((c, r));
+            self.last_drag_pos = Some((px, py));
+            self.autoscroll_dir = AutoscrollDirection::None;
+            self.last_autoscroll_ms = now_ms;
+
+            if outcome.click_count >= 2
+                && outcome.has_selection
+                && self.config.copy_on_select != CopyOnSelect::False
+                && let Some(text) = self.engine.selection_text()
+            {
+                ui.copy_text(text);
             }
             ui.grab(response);
-        } else if down && let (Some((ac, ar)), Some((c, r))) = (self.drag_anchor, cell) {
+        } else if down
+            && self.drag_active
+            && let (Some((c, r)), Some((px, py))) = (cell, pointer)
+        {
             ui.grab(response);
-            if self.last_drag_cell != Some((c, r)) {
-                self.last_drag_cell = Some((c, r));
-                match self.drag_mode {
-                    DragMode::Char => self.engine.select_range(ac, ar, c, r, false),
-                    DragMode::Rectangle => self.engine.select_range(ac, ar, c, r, true),
-                    DragMode::Word => self.engine.select_word_drag(ac, ar, c, r),
-                    DragMode::Line => self.engine.select_line_range(ar, r),
+            let sx = f64::from(px - rect.x);
+            let sy = f64::from(py - rect.y);
+            let pos_changed = self.last_drag_pos != Some((px, py));
+            if pos_changed {
+                self.last_drag_pos = Some((px, py));
+                self.autoscroll_dir =
+                    self.engine.gesture_drag(sx, sy, c, r, self.drag_rect, gesture_geom);
+            }
+            // Also detect vertical overshoot beyond grid bounds in case pointer stays clamped.
+            if self.autoscroll_dir == AutoscrollDirection::None {
+                if py < rect.y + pad_y {
+                    self.autoscroll_dir = AutoscrollDirection::Up;
+                } else if py > rect.bottom() - pad_y {
+                    self.autoscroll_dir = AutoscrollDirection::Down;
                 }
             }
-        } else if released || !down {
-            self.drag_anchor = None;
-            self.drag_mode = DragMode::Char;
-            self.last_drag_cell = None;
+            if self.autoscroll_dir != AutoscrollDirection::None
+                && now_ms.saturating_sub(self.last_autoscroll_ms) >= AUTOSCROLL_INTERVAL_MS
+            {
+                self.last_autoscroll_ms = now_ms;
+                self.autoscroll_dir =
+                    self.engine.gesture_autoscroll_tick(sx, sy, c, r, self.drag_rect, gesture_geom);
+            }
+        } else if (released || !down) && self.drag_active {
+            let dragged = self.engine.gesture_release(cell);
+            let click_count = self.press_click_count;
+            let press_cell = self.press_cell;
+            let was_rect = self.drag_rect;
+            self.drag_active = false;
+            self.drag_rect = false;
+            self.press_click_count = 0;
+            self.press_cell = None;
+            self.last_drag_pos = None;
+            self.autoscroll_dir = AutoscrollDirection::None;
+
+            if dragged
+                && self.engine.has_selection()
+                && self.config.copy_on_select != CopyOnSelect::False
+            {
+                if let Some(text) = self.engine.selection_text() {
+                    ui.copy_text(text);
+                }
+            } else if !dragged
+                && click_count == 1
+                && !was_rect
+                && self.config.cursor_click_to_move
+                && let Some((c, r)) = press_cell
+            {
+                self.try_cursor_click_to_move(c, r);
+            }
         }
 
         clicked_link
+    }
+
+    fn try_cursor_click_to_move(&mut self, target_col: u16, target_row: u16) {
+        if !self.engine.is_cursor_at_prompt() || self.engine.is_alternate_screen() {
+            return;
+        }
+        let cursor = self.engine.viewport().cursor;
+        if !cursor.in_viewport || cursor.row != target_row || cursor.col == target_col {
+            return;
+        }
+        let delta = i32::from(target_col) - i32::from(cursor.col);
+        let steps = delta.unsigned_abs().min(512);
+        let seq: &[u8] = match (delta < 0, self.engine.is_application_cursor()) {
+            (true, true) => b"\x1bOD",
+            (true, false) => b"\x1b[D",
+            (false, true) => b"\x1bOC",
+            (false, false) => b"\x1b[C",
+        };
+        let start = self.outbound.len();
+        for _ in 0..steps {
+            self.outbound.extend_from_slice(seq);
+        }
+        self.flush_outbound_range(start);
     }
 
     fn clear_hovered_link(&mut self) {
@@ -1484,6 +2018,26 @@ impl Terminal {
             self.hovered_link_key = None;
             self.hovered_link_rev = self.hovered_link_rev.wrapping_add(1);
         }
+    }
+
+    fn update_visual_bell(&mut self, now_ms: u64) -> Option<u64> {
+        if self.visual_bell_until_ms == 0 {
+            self.visual_bell_alpha = 0.0;
+            self.visual_bell_bucket = 0;
+            return None;
+        }
+        if now_ms >= self.visual_bell_until_ms {
+            self.visual_bell_until_ms = 0;
+            self.visual_bell_alpha = 0.0;
+            self.visual_bell_bucket = 0;
+            return None;
+        }
+        let dur = self.config.visual_bell_duration_ms.max(40);
+        let rem = self.visual_bell_until_ms.saturating_sub(now_ms);
+        let frac = (rem as f32 / dur as f32).clamp(0.0, 1.0);
+        self.visual_bell_alpha = frac;
+        self.visual_bell_bucket = (frac * 16.0).ceil().clamp(1.0, 16.0) as u8;
+        Some(rem.min(16))
     }
 
     fn update_blink_phase(&mut self, now_ms: u64) {
@@ -1503,6 +2057,8 @@ impl Terminal {
         focused: bool,
         hold_rem_ms: Option<u64>,
         kitty_anim_rem_ms: Option<u64>,
+        autoscroll_rem_ms: Option<u64>,
+        bell_rem_ms: Option<u64>,
     ) {
         let cursor = self.engine.viewport().cursor;
         let blink_ms = (self.config.cursor_blink
@@ -1513,7 +2069,11 @@ impl Terminal {
             && self.preedit.is_empty())
         .then(|| self.config.cursor_blink_interval_ms.max(100));
 
-        let next_delay_ms = [blink_ms, hold_rem_ms, kitty_anim_rem_ms].into_iter().flatten().min();
+        let next_delay_ms =
+            [blink_ms, hold_rem_ms, kitty_anim_rem_ms, autoscroll_rem_ms, bell_rem_ms]
+                .into_iter()
+                .flatten()
+                .min();
 
         let Some(delay_ms) = next_delay_ms else {
             if let Some(target) = self.blink_target.as_ref()
@@ -1564,9 +2124,33 @@ fn resolve_initial_theme(config: &TerminalConfig) -> TerminalTheme {
     }
 }
 
-fn pointer_grid_px(pointer: Option<(f32, f32)>, rect: Rect, padding: f32) -> (f32, f32) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchBarAction {
+    Next,
+    Prev,
+    Close,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContextAction {
+    Copy,
+    CopyHtml,
+    CopyVt,
+    SelectOutput(u16, u16),
+    SelectAll,
+    OpenSearch,
+    ClearScrollback,
+    Reset,
+}
+
+fn pointer_grid_px_xy(
+    pointer: Option<(f32, f32)>,
+    rect: Rect,
+    pad_x: f32,
+    pad_y: f32,
+) -> (f32, f32) {
     match pointer {
-        Some((px, py)) => ((px - rect.x - padding).max(0.0), (py - rect.y - padding).max(0.0)),
+        Some((px, py)) => ((px - rect.x - pad_x).max(0.0), (py - rect.y - pad_y).max(0.0)),
         None => (0.0, 0.0),
     }
 }

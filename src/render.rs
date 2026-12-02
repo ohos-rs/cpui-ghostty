@@ -90,10 +90,16 @@ impl CellMetrics {
         }
     }
 
-    /// Computes the `(cols, rows)` cell grid that fits inside `rect` with `padding`.
+    /// Computes the `(cols, rows)` cell grid that fits inside `rect` with uniform `padding`.
     pub fn grid_size(self, rect: Rect, padding: f32) -> (u16, u16) {
-        let inner_w = (rect.w - 2.0 * padding).max(0.0);
-        let inner_h = (rect.h - 2.0 * padding).max(0.0);
+        self.grid_size_xy(rect, padding, padding)
+    }
+
+    /// Computes the `(cols, rows)` cell grid that fits inside `rect` with independent horizontal
+    /// and vertical padding `(pad_x, pad_y)`.
+    pub fn grid_size_xy(self, rect: Rect, pad_x: f32, pad_y: f32) -> (u16, u16) {
+        let inner_w = (rect.w - 2.0 * pad_x).max(0.0);
+        let inner_h = (rect.h - 2.0 * pad_y).max(0.0);
         let cols = (inner_w / self.cell_width).floor().clamp(1.0, 2000.0) as u16;
         let rows = (inner_h / self.line_height).floor().clamp(1.0, 1000.0) as u16;
         (cols, rows)
@@ -106,10 +112,24 @@ impl CellMetrics {
         padding: f32,
         cols: u16,
         rows: u16,
+        pos: (f32, f32),
+    ) -> (u16, u16) {
+        self.cell_at_xy(rect, padding, padding, cols, rows, pos)
+    }
+
+    /// Converts a window-space logical pointer `(px, py)` into a clamped 0-based `(col, row)`
+    /// using independent horizontal and vertical padding `(pad_x, pad_y)`.
+    pub fn cell_at_xy(
+        self,
+        rect: Rect,
+        pad_x: f32,
+        pad_y: f32,
+        cols: u16,
+        rows: u16,
         (px, py): (f32, f32),
     ) -> (u16, u16) {
-        let gx = (px - (rect.x + padding)).max(0.0);
-        let gy = (py - (rect.y + padding)).max(0.0);
+        let gx = (px - (rect.x + pad_x)).max(0.0);
+        let gy = (py - (rect.y + pad_y)).max(0.0);
         let col = (gx / self.cell_width).floor() as u16;
         let row = (gy / self.line_height).floor() as u16;
         (col.min(cols.saturating_sub(1)), row.min(rows.saturating_sub(1)))
@@ -158,6 +178,10 @@ pub struct PaintOverlay<'a> {
     pub scrollbar_hovered: bool,
     /// Whether the scrollbar thumb is being dragged.
     pub scrollbar_dragging: bool,
+    /// Visual bell flash intensity in `0.0..=1.0` (`0.0` when inactive).
+    pub visual_bell_alpha: f32,
+    /// Whether files are currently being dragged over the terminal widget.
+    pub file_hover: bool,
 }
 
 /// Inline direct-mapped cache entry remembering whether a short ASCII symbol run (e.g. `->`, `=>`)
@@ -286,17 +310,23 @@ pub fn paint_terminal(
         if vp.reverse_video { (vp.bg, vp.fg) } else { (vp.fg, vp.bg) };
     let default_fg = default_fg_rgb.to_color();
     let default_bg = default_bg_rgb.to_color();
-    let cursor_color = if vp.reverse_video { default_fg } else { vp.cursor_color.to_color() };
+    let bg_opacity = config.background_opacity.clamp(0.0, 1.0);
+    let cursor_base = if vp.reverse_video { default_fg } else { vp.cursor_color.to_color() };
+    let cursor_color = cursor_base.alpha(config.cursor_opacity.clamp(0.0, 1.0));
 
-    // 1. Opaque surface fill covering the entire custom widget rect.
-    frame.rect(rect, default_bg);
+    // 1. Background surface fill covering the entire custom widget rect.
+    if bg_opacity >= 0.999 {
+        frame.rect(rect, default_bg);
+    } else if bg_opacity > 0.001 {
+        frame.rect(rect, default_bg.alpha(bg_opacity));
+    }
 
-    let pad = config.padding;
+    let (pad_x, pad_y) = config.effective_padding();
     let grid = Rect::new(
-        rect.x + pad,
-        rect.y + pad,
-        (rect.w - 2.0 * pad).max(0.0),
-        (rect.h - 2.0 * pad).max(0.0),
+        rect.x + pad_x,
+        rect.y + pad_y,
+        (rect.w - 2.0 * pad_x).max(0.0),
+        (rect.h - 2.0 * pad_y).max(0.0),
     );
     if grid.w <= 0.0 || grid.h <= 0.0 {
         return metrics;
@@ -473,6 +503,28 @@ pub fn paint_terminal(
             0.22
         };
         frame.rect_clipped(thumb, SCROLLBAR_WIDTH * 0.5, default_fg.alpha(alpha), rect);
+    }
+
+    // 10. Unfocused dimming (Ghostty `unfocused-split-opacity`).
+    if !overlay.focused && config.unfocused_opacity < 0.999 {
+        let dim = (1.0 - config.unfocused_opacity.clamp(0.15, 1.0)).clamp(0.0, 0.85);
+        frame.rect(rect, default_bg.alpha(dim));
+    }
+
+    // 11. Visual bell flash tint (zero allocations, decays on unified wake timer).
+    if overlay.visual_bell_alpha > 0.001 {
+        let alpha = (overlay.visual_bell_alpha.clamp(0.0, 1.0) * 0.18).min(0.25);
+        frame.rect(rect, default_fg.alpha(alpha));
+    }
+
+    // 12. File drag-over drop target frame highlight.
+    if overlay.file_hover {
+        let border = cursor_base.alpha(0.75);
+        let t = 2.0f32.min(rect.w * 0.5).min(rect.h * 0.5);
+        frame.rect_clipped(Rect::new(rect.x, rect.y, rect.w, t), 0.0, border, rect);
+        frame.rect_clipped(Rect::new(rect.x, rect.bottom() - t, rect.w, t), 0.0, border, rect);
+        frame.rect_clipped(Rect::new(rect.x, rect.y, t, rect.h), 0.0, border, rect);
+        frame.rect_clipped(Rect::new(rect.right() - t, rect.y, t, rect.h), 0.0, border, rect);
     }
 
     metrics
@@ -804,7 +856,9 @@ fn draw_unicode_run(
 
         if cluster_bytes == first.len_utf8() {
             if first != ' '
+                && !draw_box_drawing(frame, first, cell_rect, ink, clip)
                 && !draw_block_element(frame, first, cell_rect, ink, clip)
+                && !draw_braille(frame, first, cell_rect, ink, clip)
                 && !draw_powerline(frame, first, cell_rect, ink, clip)
             {
                 frame.cell_char(font, (x, baseline), cell_w, cluster_cols, first, ink, clip);
@@ -926,11 +980,384 @@ fn is_complex_script(c: char) -> bool {
     )
 }
 
-/// Box-drawing, block elements, and Powerline symbols whose foreground must match adjacent
-/// background fills without WCAG contrast shifting.
+/// Box-drawing, block elements, Braille patterns, and Powerline symbols whose foreground must
+/// match adjacent fills without WCAG contrast shifting.
 #[inline]
 fn is_graphic_shape(c: char) -> bool {
-    matches!(c, '\u{2500}'..='\u{259f}' | '\u{e0b0}'..='\u{e0d7}')
+    matches!(c, '\u{2500}'..='\u{259f}' | '\u{2800}'..='\u{28ff}' | '\u{e0b0}'..='\u{e0d7}')
+}
+
+/// Draws Unicode Box Drawing (`U+2500..=U+257F`) as pixel-snapped vector geometry so TUI borders
+/// join across adjacent cells with zero 1px seams and zero heap allocations.
+fn draw_box_drawing(frame: &mut Frame<'_>, c: char, at: Rect, color: Color, clip: Rect) -> bool {
+    const N: u8 = 0; // None
+    const L: u8 = 1; // Light
+    const H: u8 = 2; // Heavy
+    const D: u8 = 3; // Double
+
+    let code = u32::from(c);
+    if !(0x2500..=0x257f).contains(&code) {
+        return false;
+    }
+
+    let scale = frame.scale().max(1.0);
+    let snap = |v: f32| (v * scale).round() / scale;
+    let px = 1.0 / scale;
+    let light_w = (at.w * 0.11).clamp(px, (2.0 * px).max(1.0));
+    let light_w = (light_w * scale).round().max(1.0) / scale;
+    let heavy_w = (light_w * 2.0).min(at.w * 0.35);
+    let sep = (light_w * 2.0).max(2.0 * px);
+
+    let x0 = snap(at.x);
+    let x1 = snap(at.right());
+    let y0 = snap(at.y);
+    let y1 = snap(at.bottom());
+    let cx = snap(at.x + at.w * 0.5);
+    let cy = snap(at.y + at.h * 0.5);
+    let cell_clip = clip.intersect(at);
+
+    let fill_rect = |frame: &mut Frame<'_>, r: Rect| {
+        if r.w > 0.0 && r.h > 0.0 {
+            frame.rect_clipped(r, 0.0, color, cell_clip);
+        }
+    };
+
+    // Special groups: dashed lines, rounded corners, and diagonals.
+    match c {
+        // Triple / quadruple / double dashed horizontals & verticals.
+        '\u{2504}'..='\u{250b}' | '\u{254c}'..='\u{254f}' => {
+            let (vertical, heavy, dashes) = match c {
+                '\u{2504}' => (false, false, 3usize),
+                '\u{2505}' => (false, true, 3),
+                '\u{2506}' => (true, false, 3),
+                '\u{2507}' => (true, true, 3),
+                '\u{2508}' => (false, false, 4),
+                '\u{2509}' => (false, true, 4),
+                '\u{250a}' => (true, false, 4),
+                '\u{250b}' => (true, true, 4),
+                '\u{254c}' => (false, false, 2),
+                '\u{254d}' => (false, true, 2),
+                '\u{254e}' => (true, false, 2),
+                '\u{254f}' => (true, true, 2),
+                _ => (false, false, 2),
+            };
+            let t = if heavy { heavy_w } else { light_w };
+            if vertical {
+                let step = (y1 - y0) / dashes as f32;
+                let seg = (step * 0.62).max(px);
+                for i in 0..dashes {
+                    let sy = snap(y0 + i as f32 * step);
+                    fill_rect(frame, Rect::new(snap(cx - t * 0.5), sy, t, seg));
+                }
+            } else {
+                let step = (x1 - x0) / dashes as f32;
+                let seg = (step * 0.62).max(px);
+                for i in 0..dashes {
+                    let sx = snap(x0 + i as f32 * step);
+                    fill_rect(frame, Rect::new(sx, snap(cy - t * 0.5), seg, t));
+                }
+            }
+            return true;
+        }
+        // Rounded corners `╭ ╮ ╯ ╰` using stack-allocated quarter-ellipse strokes.
+        '\u{256d}'..='\u{2570}' => {
+            const STEPS: usize = 8;
+            let rx = (x1 - cx).max(px);
+            let ry = (y1 - cy).max(px);
+            let (ox, oy, a0, a1) = match c {
+                '\u{256d}' => (x1, y1, std::f32::consts::PI, 1.5 * std::f32::consts::PI), // ╭ right+down
+                '\u{256e}' => (x0, y1, 1.5 * std::f32::consts::PI, 2.0 * std::f32::consts::PI), // ╮ left+down
+                '\u{256f}' => (x0, y0, 0.0, 0.5 * std::f32::consts::PI), // ╯ left+up
+                _ => (x1, y0, 0.5 * std::f32::consts::PI, std::f32::consts::PI), // ╰ right+up
+            };
+            let mut lines = [Stroke::Line(0.0, 0.0, 0.0, 0.0); STEPS];
+            let mut px0 = ox + rx * a0.cos();
+            let mut py0 = oy + ry * a0.sin();
+            for (i, slot) in lines.iter_mut().enumerate() {
+                let frac = (i + 1) as f32 / STEPS as f32;
+                let ang = a0 + (a1 - a0) * frac;
+                let px1 = ox + rx * ang.cos();
+                let py1 = oy + ry * ang.sin();
+                *slot = Stroke::Line(px0, py0, px1, py1);
+                px0 = px1;
+                py0 = py1;
+            }
+            frame.stroke(&lines, light_w, color, cell_clip);
+            return true;
+        }
+        // Diagonals `╱ ╲ ╳`.
+        '\u{2571}' => {
+            frame.stroke(&[Stroke::Line(x0, y1, x1, y0)], light_w, color, cell_clip);
+            return true;
+        }
+        '\u{2572}' => {
+            frame.stroke(&[Stroke::Line(x0, y0, x1, y1)], light_w, color, cell_clip);
+            return true;
+        }
+        '\u{2573}' => {
+            frame.stroke(
+                &[Stroke::Line(x0, y1, x1, y0), Stroke::Line(x0, y0, x1, y1)],
+                light_w,
+                color,
+                cell_clip,
+            );
+            return true;
+        }
+        _ => {}
+    }
+
+    // Straight, corner, tee, cross, double, and half-line arms `[left, right, up, down]`.
+    let [left, right, up, down]: [u8; 4] = match code {
+        0x2500 => [L, L, N, N],
+        0x2501 => [H, H, N, N],
+        0x2502 => [N, N, L, L],
+        0x2503 => [N, N, H, H],
+        0x250c => [N, L, N, L],
+        0x250d => [N, H, N, L],
+        0x250e => [N, L, N, H],
+        0x250f => [N, H, N, H],
+        0x2510 => [L, N, N, L],
+        0x2511 => [H, N, N, L],
+        0x2512 => [L, N, N, H],
+        0x2513 => [H, N, N, H],
+        0x2514 => [N, L, L, N],
+        0x2515 => [N, H, L, N],
+        0x2516 => [N, L, H, N],
+        0x2517 => [N, H, H, N],
+        0x2518 => [L, N, L, N],
+        0x2519 => [H, N, L, N],
+        0x251a => [L, N, H, N],
+        0x251b => [H, N, H, N],
+        0x251c => [N, L, L, L],
+        0x251d => [N, H, L, L],
+        0x251e => [N, L, H, L],
+        0x251f => [N, L, L, H],
+        0x2520 => [N, L, H, H],
+        0x2521 => [N, H, H, L],
+        0x2522 => [N, H, L, H],
+        0x2523 => [N, H, H, H],
+        0x2524 => [L, N, L, L],
+        0x2525 => [H, N, L, L],
+        0x2526 => [L, N, H, L],
+        0x2527 => [L, N, L, H],
+        0x2528 => [L, N, H, H],
+        0x2529 => [H, N, H, L],
+        0x252a => [H, N, L, H],
+        0x252b => [H, N, H, H],
+        0x252c => [L, L, N, L],
+        0x252d => [H, L, N, L],
+        0x252e => [L, H, N, L],
+        0x252f => [H, H, N, L],
+        0x2530 => [L, L, N, H],
+        0x2531 => [H, L, N, H],
+        0x2532 => [L, H, N, H],
+        0x2533 => [H, H, N, H],
+        0x2534 => [L, L, L, N],
+        0x2535 => [H, L, L, N],
+        0x2536 => [L, H, L, N],
+        0x2537 => [H, H, L, N],
+        0x2538 => [L, L, H, N],
+        0x2539 => [H, L, H, N],
+        0x253a => [L, H, H, N],
+        0x253b => [H, H, H, N],
+        0x253c => [L, L, L, L],
+        0x253d => [H, L, L, L],
+        0x253e => [L, H, L, L],
+        0x253f => [H, H, L, L],
+        0x2540 => [L, L, H, L],
+        0x2541 => [L, L, L, H],
+        0x2542 => [L, L, H, H],
+        0x2543 => [H, L, H, L],
+        0x2544 => [L, H, H, L],
+        0x2545 => [H, L, L, H],
+        0x2546 => [L, H, L, H],
+        0x2547 => [H, H, H, L],
+        0x2548 => [H, H, L, H],
+        0x2549 => [H, L, H, H],
+        0x254a => [L, H, H, H],
+        0x254b => [H, H, H, H],
+        0x2550 => [D, D, N, N],
+        0x2551 => [N, N, D, D],
+        0x2552 => [N, D, N, L],
+        0x2553 => [N, L, N, D],
+        0x2554 => [N, D, N, D],
+        0x2555 => [D, N, N, L],
+        0x2556 => [L, N, N, D],
+        0x2557 => [D, N, N, D],
+        0x2558 => [N, D, L, N],
+        0x2559 => [N, L, D, N],
+        0x255a => [N, D, D, N],
+        0x255b => [D, N, L, N],
+        0x255c => [L, N, D, N],
+        0x255d => [D, N, D, N],
+        0x255e => [N, D, L, L],
+        0x255f => [N, L, D, D],
+        0x2560 => [N, D, D, D],
+        0x2561 => [D, N, L, L],
+        0x2562 => [L, N, D, D],
+        0x2563 => [D, N, D, D],
+        0x2564 => [D, D, N, L],
+        0x2565 => [L, L, N, D],
+        0x2566 => [D, D, N, D],
+        0x2567 => [D, D, L, N],
+        0x2568 => [L, L, D, N],
+        0x2569 => [D, D, D, N],
+        0x256a => [D, D, L, L],
+        0x256b => [L, L, D, D],
+        0x256c => [D, D, D, D],
+        0x2574 => [L, N, N, N],
+        0x2575 => [N, N, L, N],
+        0x2576 => [N, L, N, N],
+        0x2577 => [N, N, N, L],
+        0x2578 => [H, N, N, N],
+        0x2579 => [N, N, H, N],
+        0x257a => [N, H, N, N],
+        0x257b => [N, N, N, H],
+        0x257c => [L, H, N, N],
+        0x257d => [N, N, L, H],
+        0x257e => [H, L, N, N],
+        0x257f => [N, N, H, L],
+        _ => return false,
+    };
+
+    let has_v_double = up == D || down == D;
+    let has_h_double = left == D || right == D;
+    let max_v = match up.max(down) {
+        H => heavy_w,
+        L => light_w,
+        D => sep + light_w,
+        _ => light_w,
+    };
+    let max_h = match left.max(right) {
+        H => heavy_w,
+        L => light_w,
+        D => sep + light_w,
+        _ => light_w,
+    };
+
+    let xl = snap(cx - sep * 0.5 - light_w * 0.5);
+    let xr = snap(cx + sep * 0.5 - light_w * 0.5);
+    let yt = snap(cy - sep * 0.5 - light_w * 0.5);
+    let yb = snap(cy + sep * 0.5 - light_w * 0.5);
+
+    // Draw horizontal arms.
+    let draw_h = |frame: &mut Frame<'_>, kind: u8, is_left: bool| {
+        if kind == N {
+            return;
+        }
+        if kind == D {
+            let (top_end, bot_end) = if is_left {
+                let outer = if has_v_double { xr + light_w } else { cx + light_w * 0.5 };
+                let inner = if has_v_double { xl + light_w } else { cx + light_w * 0.5 };
+                let t_end = if up == D { inner } else { outer };
+                let b_end = if down == D { inner } else { outer };
+                (t_end, b_end)
+            } else {
+                let outer = if has_v_double { xl } else { cx - light_w * 0.5 };
+                let inner = if has_v_double { xr } else { cx - light_w * 0.5 };
+                let t_start = if up == D { inner } else { outer };
+                let b_start = if down == D { inner } else { outer };
+                (t_start, b_start)
+            };
+            if is_left {
+                fill_rect(frame, Rect::new(x0, yt, top_end - x0, light_w));
+                fill_rect(frame, Rect::new(x0, yb, bot_end - x0, light_w));
+            } else {
+                fill_rect(frame, Rect::new(top_end, yt, x1 - top_end, light_w));
+                fill_rect(frame, Rect::new(bot_end, yb, x1 - bot_end, light_w));
+            }
+            return;
+        }
+        let t = if kind == H { heavy_w } else { light_w };
+        let y = snap(cy - t * 0.5);
+        if is_left {
+            let end = if up != N || down != N { snap(cx + max_v * 0.5) } else { cx };
+            fill_rect(frame, Rect::new(x0, y, end - x0, t));
+        } else {
+            let start = if up != N || down != N { snap(cx - max_v * 0.5) } else { cx };
+            fill_rect(frame, Rect::new(start, y, x1 - start, t));
+        }
+    };
+
+    // Draw vertical arms.
+    let draw_v = |frame: &mut Frame<'_>, kind: u8, is_up: bool| {
+        if kind == N {
+            return;
+        }
+        if kind == D {
+            let (left_end, right_end) = if is_up {
+                let outer = if has_h_double { yb + light_w } else { cy + light_w * 0.5 };
+                let inner = if has_h_double { yt + light_w } else { cy + light_w * 0.5 };
+                let l_end = if left == D { inner } else { outer };
+                let r_end = if right == D { inner } else { outer };
+                (l_end, r_end)
+            } else {
+                let outer = if has_h_double { yt } else { cy - light_w * 0.5 };
+                let inner = if has_h_double { yb } else { cy - light_w * 0.5 };
+                let l_start = if left == D { inner } else { outer };
+                let r_start = if right == D { inner } else { outer };
+                (l_start, r_start)
+            };
+            if is_up {
+                fill_rect(frame, Rect::new(xl, y0, light_w, left_end - y0));
+                fill_rect(frame, Rect::new(xr, y0, light_w, right_end - y0));
+            } else {
+                fill_rect(frame, Rect::new(xl, left_end, light_w, y1 - left_end));
+                fill_rect(frame, Rect::new(xr, right_end, light_w, y1 - right_end));
+            }
+            return;
+        }
+        let t = if kind == H { heavy_w } else { light_w };
+        let x = snap(cx - t * 0.5);
+        if is_up {
+            let end = if left != N || right != N { snap(cy + max_h * 0.5) } else { cy };
+            fill_rect(frame, Rect::new(x, y0, t, end - y0));
+        } else {
+            let start = if left != N || right != N { snap(cy - max_h * 0.5) } else { cy };
+            fill_rect(frame, Rect::new(x, start, t, y1 - start));
+        }
+    };
+
+    draw_h(frame, left, true);
+    draw_h(frame, right, false);
+    draw_v(frame, up, true);
+    draw_v(frame, down, false);
+    true
+}
+
+/// Draws Unicode Braille Patterns (`U+2800..=U+28FF`) as crisp pixel-aligned 2x4 dot matrices
+/// with zero heap allocations.
+fn draw_braille(frame: &mut Frame<'_>, c: char, at: Rect, color: Color, clip: Rect) -> bool {
+    const DOTS: [(u8, u8); 8] = [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2), (0, 3), (1, 3)];
+
+    let code = u32::from(c);
+    if !(0x2800..=0x28ff).contains(&code) {
+        return false;
+    }
+    let mask = (code - 0x2800) as u8;
+    if mask == 0 {
+        return true;
+    }
+
+    let scale = frame.scale().max(1.0);
+    let snap = |v: f32| (v * scale).round() / scale;
+    let px = 1.0 / scale;
+
+    let slot_w = at.w * 0.5;
+    let slot_h = at.h * 0.25;
+    let dot_w = ((slot_w * 0.55) * scale).round().max(1.0) / scale;
+    let dot_h = ((slot_h * 0.55) * scale).round().max(1.0) / scale;
+    let pad_x = ((slot_w - dot_w) * 0.5).max(0.0);
+    let pad_y = ((slot_h - dot_h) * 0.5).max(0.0);
+
+    for (bit, &(col, row)) in DOTS.iter().enumerate() {
+        if mask & (1 << bit) != 0 {
+            let dx = snap(at.x + f32::from(col) * slot_w + pad_x);
+            let dy = snap(at.y + f32::from(row) * slot_h + pad_y);
+            frame.rect_clipped(Rect::new(dx, dy, dot_w.max(px), dot_h.max(px)), 0.0, color, clip);
+        }
+    }
+    true
 }
 
 /// Draws Unicode Block Elements (`U+2580..=U+259F`) as pixel-aligned rectangles so adjacent rows
@@ -1316,7 +1743,9 @@ fn draw_block_cursor_glyph(
             let cluster = &rest[..bytes];
             let first = cluster.chars().next().unwrap_or(' ');
             if first != ' '
+                && !draw_box_drawing(frame, first, at, ink, ink_clip)
                 && !draw_block_element(frame, first, at, ink, ink_clip)
+                && !draw_braille(frame, first, at, ink, ink_clip)
                 && !draw_powerline(frame, first, at, ink, ink_clip)
             {
                 if bytes == first.len_utf8() {
@@ -1535,13 +1964,25 @@ pub fn ime_caret_rect(
     preedit: &str,
     preedit_cursor: Option<Range<usize>>,
 ) -> Option<Rect> {
+    ime_caret_rect_xy(vp, padding, padding, metrics, preedit, preedit_cursor)
+}
+
+/// Computes the IME caret rectangle in canvas-local coordinates using independent `(pad_x, pad_y)`.
+pub fn ime_caret_rect_xy(
+    vp: &ViewportBuffer,
+    pad_x: f32,
+    pad_y: f32,
+    metrics: CellMetrics,
+    preedit: &str,
+    preedit_cursor: Option<Range<usize>>,
+) -> Option<Rect> {
     let c = vp.cursor;
     if !c.in_viewport {
         return None;
     }
     let col = if c.at_wide_tail { c.col.saturating_sub(1) } else { c.col };
-    let mut x = padding + f32::from(col) * metrics.cell_width;
-    let y = padding + f32::from(c.row) * metrics.line_height;
+    let mut x = pad_x + f32::from(col) * metrics.cell_width;
+    let y = pad_y + f32::from(c.row) * metrics.line_height;
     if !preedit.is_empty() {
         let end = preedit_cursor.map(|r| r.end).unwrap_or(preedit.len()).min(preedit.len());
         if preedit.is_char_boundary(end) {

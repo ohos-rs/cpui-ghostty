@@ -12,6 +12,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use unicode_width::UnicodeWidthChar;
 
@@ -27,20 +28,26 @@ use ghostty_vt::{
     Event as VtEvent, RenderState, Terminal, TerminalOptions, fmt, focus,
     key::{self, KittyKeyFlags},
     mouse, paste,
-    render::{self, CellIterator, CursorVisualStyle, Dirty, RowIterator},
-    screen::{CellContentTag, CellWide, RowSemanticPrompt, Screen},
+    render::{self, CellIterator, CursorVisualStyle, Dirty, Overscan, RowIterator},
+    screen::{CellContentTag, CellWide, RowSemanticPrompt, Screen, TrackedGridRef},
     search::Search,
     selection::{
         self, FormatOptions, SelectLineOptions, SelectWordBetweenOptions, SelectWordOptions,
         Selection,
+        gesture::{
+            Autoscroll as VtAutoscroll, AutoscrollTickEvent, DeepPressEvent, DragEvent,
+            Geometry as VtGestureGeometry, Gesture, PressEvent, ReleaseEvent,
+        },
     },
     snapshot,
     style::{Palette, RgbColor, StyleColor, Underline},
     terminal::{
         ClipboardWritePolicy, ColorScheme, CompressionActivity,
         CompressionMode as VtCompressionMode, CompressionResult as VtCompressionResult,
-        CursorStyle as VtCursorStyle, Mode, ModeKind, Point, PointCoordinate, PointSpace,
-        ProgressState as VtProgressState, ScrollViewport,
+        ConformanceLevel, CursorStyle as VtCursorStyle, DeviceAttributeFeature, DeviceAttributes,
+        DeviceType, Mode, ModeKind, Point, PointCoordinate, PointSpace, PrimaryDeviceAttributes,
+        ProgressState as VtProgressState, ScrollViewport, SecondaryDeviceAttributes,
+        TertiaryDeviceAttributes,
     },
 };
 
@@ -562,6 +569,89 @@ pub enum MouseButton {
     WheelUp,
     /// Scroll wheel down.
     WheelDown,
+    /// Scroll wheel left.
+    WheelLeft,
+    /// Scroll wheel right.
+    WheelRight,
+}
+
+/// Direction requested by `libghostty-vt`'s native selection gesture when dragging past the
+/// viewport edges.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AutoscrollDirection {
+    /// No edge autoscroll requested.
+    #[default]
+    None,
+    /// Autoscroll upward into scrollback.
+    Up,
+    /// Autoscroll downward toward the live bottom.
+    Down,
+}
+
+/// Surface geometry passed to `libghostty-vt`'s native selection gesture engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GestureGeometry {
+    /// Terminal width in columns.
+    pub columns: u32,
+    /// Width of one cell in surface logical pixels.
+    pub cell_width: u32,
+    /// Left grid padding in surface logical pixels.
+    pub padding_left: u32,
+    /// Height of the terminal surface in logical pixels.
+    pub screen_height: u32,
+}
+
+/// Result of a native `libghostty-vt` selection gesture press event.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GesturePressOutcome {
+    /// Detected repeat click count (`1` = single, `2` = double, `3` = triple).
+    pub click_count: u8,
+    /// Whether the press immediately produced a non-empty selection (e.g. double/triple click).
+    pub has_selection: bool,
+}
+
+/// Custom DA1 / DA2 / DA3 device attribute identity reported to terminal queries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceAttributesConfig {
+    /// DA1 conformance level (e.g. `62` for VT220).
+    pub primary_conformance: u16,
+    /// DA1 feature codes (up to 64 entries, e.g. `[22]` for ANSI color).
+    pub primary_features: Vec<u16>,
+    /// DA2 device type (e.g. `1` for VT220).
+    pub secondary_device_type: u16,
+    /// DA2 firmware version number.
+    pub secondary_firmware_version: u16,
+    /// DA2 ROM cartridge number.
+    pub secondary_rom_cartridge: u16,
+    /// DA3 unit identifier.
+    pub tertiary_unit_id: u32,
+}
+
+impl Default for DeviceAttributesConfig {
+    fn default() -> Self {
+        Self {
+            primary_conformance: 62,
+            primary_features: vec![22],
+            secondary_device_type: 1,
+            secondary_firmware_version: 10,
+            secondary_rom_cartridge: 0,
+            tertiary_unit_id: 0,
+        }
+    }
+}
+
+/// A scrollback- and reflow-stable anchor tracking a cell inside `libghostty-vt`.
+#[derive(Debug)]
+pub struct GridAnchor {
+    inner: TrackedGridRef,
+}
+
+impl GridAnchor {
+    /// Returns `true` while this anchor still points to a live cell in its terminal.
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        self.inner.has_value()
+    }
 }
 
 /// Diagnostic breakdown of heap memory retained by [`GhosttyEngine`].
@@ -890,6 +980,12 @@ struct TerminalPolicies {
     enquiry_response: Option<Vec<u8>>,
     semantic_prompt_line_selection: bool,
     sync_output_timeout_ms: u64,
+    xtversion: Option<String>,
+    terminfo_name: Option<String>,
+    glyph_protocol_enabled: bool,
+    device_attributes: Option<DeviceAttributesConfig>,
+    word_boundary_chars: Vec<char>,
+    render_overscan: (u16, u16),
     #[cfg(feature = "kitty-graphics")]
     kitty_storage_limit_bytes: u64,
     #[cfg(feature = "kitty-graphics")]
@@ -912,6 +1008,16 @@ impl TerminalPolicies {
             enquiry_response: config.enquiry_response.clone(),
             semantic_prompt_line_selection: config.semantic_prompt_line_selection,
             sync_output_timeout_ms: config.sync_output_timeout_ms,
+            xtversion: config.xtversion.clone(),
+            terminfo_name: config.terminfo_name.clone(),
+            glyph_protocol_enabled: config.glyph_protocol_enabled,
+            device_attributes: None,
+            word_boundary_chars: config
+                .selection_word_chars
+                .as_deref()
+                .map(|s| s.chars().collect())
+                .unwrap_or_default(),
+            render_overscan: (config.render_overscan_rows, config.render_overscan_rows),
             #[cfg(feature = "kitty-graphics")]
             kitty_storage_limit_bytes: config.kitty_storage_limit_bytes,
             #[cfg(feature = "kitty-graphics")]
@@ -931,6 +1037,14 @@ impl TerminalPolicies {
         let _ = term.set_title_report(self.title_report);
         term.set_size_reports(self.size_reports);
         term.set_enquiry_response(self.enquiry_response.clone());
+        let xtver = self
+            .xtversion
+            .clone()
+            .unwrap_or_else(|| format!("cpui-ghostty {}", env!("CARGO_PKG_VERSION")));
+        term.set_xtversion(Some(xtver));
+        let _ = term.set_terminfo_name(self.terminfo_name.as_deref());
+        let _ = term.set_glyph_protocol_enabled(self.glyph_protocol_enabled);
+        term.set_device_attributes(self.device_attributes.as_ref().map(to_vt_device_attributes));
         #[cfg(feature = "kitty-graphics")]
         {
             let _ = term.set_kitty_image_storage_limit(self.kitty_storage_limit_bytes);
@@ -971,6 +1085,12 @@ pub struct GhosttyEngine {
     next_injected_gen: u64,
     key_encoder: key::Encoder,
     mouse_encoder: mouse::Encoder,
+    gesture: Gesture,
+    gesture_press: PressEvent,
+    gesture_drag: DragEvent,
+    gesture_release: ReleaseEvent,
+    gesture_autoscroll: AutoscrollTickEvent,
+    gesture_deep_press: DeepPressEvent,
     search: Search,
     search_query: String,
     search_dirty: bool,
@@ -1024,7 +1144,6 @@ impl GhosttyEngine {
         let _ = term.resize(cols, rows, cell_width_px, cell_height_px);
         let _ = term.set_scrollback_max_lines(Some(max_scrollback_lines));
         let _ = term.set_continuation_max_bytes(65_536);
-        term.set_xtversion(Some(format!("cpui-ghostty {}", env!("CARGO_PKG_VERSION"))));
         term.set_clipboard_write_policy(if config.clipboard_write_allowed {
             ClipboardWritePolicy::Allow
         } else {
@@ -1041,13 +1160,33 @@ impl GhosttyEngine {
         let hold_capture = Rc::new(RefCell::new(HoldCapture::new(theme.clone())));
         install_render_hold_cb(&mut term, Rc::clone(&hold_capture));
 
-        let render_state = RenderState::new().expect("libghostty-vt render state failed");
+        let mut render_state = RenderState::new().expect("libghostty-vt render state failed");
+        if policies.render_overscan != (0, 0) {
+            let _ = render_state.set_overscan(Overscan {
+                above: policies.render_overscan.0,
+                below: policies.render_overscan.1,
+            });
+        }
         let row_iter = RowIterator::new().expect("libghostty-vt row iterator failed");
         let cell_iter = CellIterator::new().expect("libghostty-vt cell iterator failed");
         #[cfg(feature = "kitty-graphics")]
         let image_iter = ImageIterator::new().expect("libghostty-vt image iterator failed");
         let key_encoder = key::Encoder::new().expect("libghostty-vt key encoder failed");
         let mouse_encoder = mouse::Encoder::new().expect("libghostty-vt mouse encoder failed");
+        let gesture = Gesture::new().expect("libghostty-vt selection gesture failed");
+        let mut gesture_press = PressEvent::new().expect("libghostty-vt gesture press failed");
+        let mut gesture_drag = DragEvent::new().expect("libghostty-vt gesture drag failed");
+        let gesture_release = ReleaseEvent::new().expect("libghostty-vt gesture release failed");
+        let mut gesture_autoscroll =
+            AutoscrollTickEvent::new().expect("libghostty-vt gesture autoscroll failed");
+        let mut gesture_deep_press =
+            DeepPressEvent::new().expect("libghostty-vt gesture deep press failed");
+        if !policies.word_boundary_chars.is_empty() {
+            let _ = gesture_press.set_word_boundary_codepoints(&policies.word_boundary_chars);
+            let _ = gesture_drag.set_word_boundary_codepoints(&policies.word_boundary_chars);
+            let _ = gesture_autoscroll.set_word_boundary_codepoints(&policies.word_boundary_chars);
+            let _ = gesture_deep_press.set_word_boundary_codepoints(&policies.word_boundary_chars);
+        }
         let search = Search::new(&term).expect("libghostty-vt search failed");
 
         let viewport = ViewportBuffer::new(cols, rows, &theme);
@@ -1079,6 +1218,12 @@ impl GhosttyEngine {
             next_injected_gen: 1,
             key_encoder,
             mouse_encoder,
+            gesture,
+            gesture_press,
+            gesture_drag,
+            gesture_release,
+            gesture_autoscroll,
+            gesture_deep_press,
             search,
             search_query: String::new(),
             search_dirty: false,
@@ -1214,6 +1359,124 @@ impl GhosttyEngine {
         self.drain_events(out_events);
     }
 
+    /// Feeds VT bytes until the parser reaches a clean ground boundary, returning the number of
+    /// consumed bytes if a ground boundary was hit inside `bytes` (`None` if all bytes were
+    /// consumed without an early stop).
+    pub fn feed_until_ground(
+        &mut self,
+        bytes: &[u8],
+        out_events: &mut Vec<TerminalEvent>,
+    ) -> Option<usize> {
+        if bytes.is_empty() {
+            return None;
+        }
+        let stopped = self.term.vt_write_until_ground(bytes).ok().flatten();
+        let consumed = stopped.unwrap_or(bytes.len());
+        self.term_mutated = true;
+        if !self.search_query.is_empty() {
+            self.search_dirty = true;
+        }
+        if self.clipboard_read_allowed && consumed > 0 {
+            self.osc52_scanner.scan(&bytes[..consumed], true, out_events);
+        }
+        self.drain_events(out_events);
+        stopped
+    }
+
+    /// Configures off-viewport overscan rows tracked by `libghostty-vt`'s `RenderState`.
+    pub fn set_render_overscan(&mut self, top: u16, bottom: u16) -> bool {
+        self.policies.render_overscan = (top, bottom);
+        let ok = self.render_state.set_overscan(Overscan { above: top, below: bottom }).is_ok();
+        if ok {
+            self.force_rebuild = true;
+        }
+        ok
+    }
+
+    /// Returns the configured `(top, bottom)` `RenderState` overscan rows.
+    #[inline]
+    pub const fn render_overscan(&self) -> (u16, u16) {
+        self.policies.render_overscan
+    }
+
+    /// Configures custom DA1/DA2/DA3 device attributes (`None` restores `libghostty-vt` defaults).
+    pub fn set_device_attributes(&mut self, attrs: Option<DeviceAttributesConfig>) {
+        self.term.set_device_attributes(attrs.as_ref().map(to_vt_device_attributes));
+        self.policies.device_attributes = attrs;
+    }
+
+    /// Configures the `XTVERSION` (`CSI > q`) response string (`None` restores the crate default).
+    pub fn set_xtversion(&mut self, version: Option<String>) {
+        self.policies.xtversion = version;
+        let effective = self
+            .policies
+            .xtversion
+            .clone()
+            .unwrap_or_else(|| format!("cpui-ghostty {}", env!("CARGO_PKG_VERSION")));
+        self.term.set_xtversion(Some(effective));
+    }
+
+    /// Configures the terminfo entry name used by `libghostty-vt` for `XTGETTCAP` queries.
+    pub fn set_terminfo_name(&mut self, name: Option<&str>) -> bool {
+        self.policies.terminfo_name = name.map(ToOwned::to_owned);
+        self.term.set_terminfo_name(name).is_ok()
+    }
+
+    /// Enables or disables `libghostty-vt`'s custom glyph protocol.
+    pub fn set_glyph_protocol_enabled(&mut self, enabled: bool) -> bool {
+        self.policies.glyph_protocol_enabled = enabled;
+        self.term.set_glyph_protocol_enabled(enabled).is_ok()
+    }
+
+    /// Configures the default reset state of an arbitrary DEC private mode number (`CSI ? <mode>`).
+    pub fn set_dec_mode_default(&mut self, mode: u16, value: bool) -> bool {
+        self.term.set_mode_default(Mode::new(mode, ModeKind::Dec), value).is_ok()
+    }
+
+    /// Creates a scrollback- and reflow-stable [`GridAnchor`] tracking viewport cell `(col, row)`.
+    pub fn track_viewport_cell(&self, col: u16, row: u16) -> Option<GridAnchor> {
+        let pt = Point::Viewport(PointCoordinate {
+            x: col.min(self.cols().saturating_sub(1)),
+            y: u32::from(row.min(self.rows().saturating_sub(1))),
+        });
+        self.term.track_grid_ref(pt).ok().map(|inner| GridAnchor { inner })
+    }
+
+    /// Resolves a tracked [`GridAnchor`] back to its current 0-based viewport `(col, row)`,
+    /// returning `None` if scrolled out of the visible viewport or evicted.
+    pub fn resolve_anchor_viewport(&self, anchor: &GridAnchor) -> Option<(u16, u16)> {
+        let grid_ref = anchor.inner.snapshot(&self.term).ok()??;
+        let coord = self.term.point_from_grid_ref(&grid_ref, PointSpace::Viewport).ok()??;
+        let row = u16::try_from(coord.y).ok()?;
+        (row < self.rows()).then_some((coord.x, row))
+    }
+
+    /// Resolves a tracked [`GridAnchor`] back to its absolute 0-based screen `(col, row)` across
+    /// scrollback + active screen, returning `None` if evicted.
+    pub fn resolve_anchor_screen(&self, anchor: &GridAnchor) -> Option<(u16, usize)> {
+        let grid_ref = anchor.inner.snapshot(&self.term).ok()??;
+        let coord = self.term.point_from_grid_ref(&grid_ref, PointSpace::Screen).ok()??;
+        Some((coord.x, coord.y as usize))
+    }
+
+    /// Updates custom word boundary codepoints used by word selection and selection gestures
+    /// (`None` or empty restores `libghostty-vt`'s defaults).
+    pub fn set_word_boundary_chars(&mut self, chars: Option<&str>) {
+        self.policies.word_boundary_chars = chars.map(|s| s.chars().collect()).unwrap_or_default();
+        if !self.policies.word_boundary_chars.is_empty() {
+            let _ =
+                self.gesture_press.set_word_boundary_codepoints(&self.policies.word_boundary_chars);
+            let _ =
+                self.gesture_drag.set_word_boundary_codepoints(&self.policies.word_boundary_chars);
+            let _ = self
+                .gesture_autoscroll
+                .set_word_boundary_codepoints(&self.policies.word_boundary_chars);
+            let _ = self
+                .gesture_deep_press
+                .set_word_boundary_codepoints(&self.policies.word_boundary_chars);
+        }
+    }
+
     /// Drains any pending side-effect events queued inside `libghostty-vt` (for example DEC 2048
     /// in-band resize reports emitted by [`Self::resize`]).
     pub fn drain_events(&mut self, out_events: &mut Vec<TerminalEvent>) {
@@ -1312,6 +1575,7 @@ impl GhosttyEngine {
 
     /// Performs a full terminal reset (RIS), clearing screen, scrollback, modes, and image caches.
     pub fn reset(&mut self) {
+        self.gesture.reset(&self.term);
         self.term.reset();
         {
             let mut hold = self.hold_capture.borrow_mut();
@@ -1795,11 +2059,15 @@ impl GhosttyEngine {
             x: col.min(self.cols().saturating_sub(1)),
             y: u32::from(row.min(self.rows().saturating_sub(1))),
         });
-        if let Ok(grid_ref) = self.term.grid_ref(pt)
-            && let Ok(Some(sel)) = self.term.select_word(SelectWordOptions::new(grid_ref))
-        {
-            let _ = self.term.set_selection(Some(&sel));
-            self.force_rebuild = true;
+        if let Ok(grid_ref) = self.term.grid_ref(pt) {
+            let mut opts = SelectWordOptions::new(grid_ref);
+            if !self.policies.word_boundary_chars.is_empty() {
+                opts = opts.with_boundary_codepoints(&self.policies.word_boundary_chars);
+            }
+            if let Ok(Some(sel)) = self.term.select_word(opts) {
+                let _ = self.term.set_selection(Some(&sel));
+                self.force_rebuild = true;
+            }
         }
     }
 
@@ -1953,6 +2221,186 @@ impl GhosttyEngine {
         } else {
             false
         }
+    }
+
+    /// Returns `true` if viewport cell `(col, row)` sits inside an OSC 133 command output block.
+    pub fn has_output_at(&self, col: u16, row: u16) -> bool {
+        let pt = Point::Viewport(PointCoordinate {
+            x: col.min(self.cols().saturating_sub(1)),
+            y: u32::from(row.min(self.rows().saturating_sub(1))),
+        });
+        self.term
+            .grid_ref(pt)
+            .ok()
+            .and_then(|g| self.term.select_output(g).ok().flatten())
+            .is_some()
+    }
+
+    /// Extends the active selection to viewport cell `(col, row)` (used for `Shift+Click`).
+    ///
+    /// If no selection exists yet, anchors from the current cursor cell when in viewport.
+    pub fn extend_selection_to(&mut self, col: u16, row: u16) -> bool {
+        let target_pt = Point::Viewport(PointCoordinate {
+            x: col.min(self.cols().saturating_sub(1)),
+            y: u32::from(row.min(self.rows().saturating_sub(1))),
+        });
+        let Ok(end_ref) = self.term.grid_ref(target_pt) else {
+            return false;
+        };
+        if let Ok(Some(existing)) = self.term.selection() {
+            let sel = Selection::new(existing.start(), end_ref, existing.is_rectangle());
+            let _ = self.term.set_selection(Some(&sel));
+            self.force_rebuild = true;
+            return true;
+        }
+        let cursor_pt = Point::Active(PointCoordinate {
+            x: self.term.cursor_x().unwrap_or(0).min(self.cols().saturating_sub(1)),
+            y: u32::from(self.term.cursor_y().unwrap_or(0).min(self.rows().saturating_sub(1))),
+        });
+        if let Ok(start_ref) = self.term.grid_ref(cursor_pt) {
+            let sel = Selection::new(start_ref, end_ref, false);
+            let _ = self.term.set_selection(Some(&sel));
+            self.force_rebuild = true;
+            return true;
+        }
+        false
+    }
+
+    /// Applies a pointer press to `libghostty-vt`'s native selection [`Gesture`] state machine
+    /// (handling multi-click counting, repeat distance/interval, and semantic-prompt behavior).
+    pub fn gesture_press(
+        &mut self,
+        x_px: f64,
+        y_px: f64,
+        col: u16,
+        row: u16,
+        time_ms: u64,
+    ) -> GesturePressOutcome {
+        let pt = Point::Viewport(PointCoordinate {
+            x: col.min(self.cols().saturating_sub(1)),
+            y: u32::from(row.min(self.rows().saturating_sub(1))),
+        });
+        let Ok(grid_ref) = self.term.grid_ref(pt) else {
+            return GesturePressOutcome::default();
+        };
+        let _ = self.gesture_press.set_position(x_px, y_px);
+        let _ = self.gesture_press.set_time(Duration::from_millis(time_ms));
+        let _ = self.gesture_press.set_repeat_interval(Duration::from_millis(450));
+        let _ = self.gesture_press.set_repeat_distance(12.0);
+        let maybe_sel =
+            self.gesture_press.apply(&mut self.gesture, &self.term, grid_ref).ok().flatten();
+        let click_count = self.gesture.click_count(&self.term).unwrap_or(1);
+        if let Some(sel) = maybe_sel {
+            // Honor OSC 133 semantic prompt boundary on triple-click line selection.
+            if click_count >= 3 && self.policies.semantic_prompt_line_selection {
+                self.select_line_at(col, row);
+            } else {
+                let _ = self.term.set_selection(Some(&sel));
+                self.force_rebuild = true;
+            }
+            GesturePressOutcome { click_count, has_selection: true }
+        } else {
+            self.clear_selection();
+            GesturePressOutcome { click_count, has_selection: false }
+        }
+    }
+
+    /// Applies a pointer drag update to `libghostty-vt`'s native selection [`Gesture`] state
+    /// machine, returning any requested viewport edge [`AutoscrollDirection`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn gesture_drag(
+        &mut self,
+        x_px: f64,
+        y_px: f64,
+        col: u16,
+        row: u16,
+        rectangle: bool,
+        geometry: GestureGeometry,
+    ) -> AutoscrollDirection {
+        let pt = Point::Viewport(PointCoordinate {
+            x: col.min(self.cols().saturating_sub(1)),
+            y: u32::from(row.min(self.rows().saturating_sub(1))),
+        });
+        let Ok(grid_ref) = self.term.grid_ref(pt) else {
+            return AutoscrollDirection::None;
+        };
+        let _ = self.gesture_drag.set_position(x_px, y_px);
+        let _ = self.gesture_drag.set_rectangle(rectangle);
+        let vt_geom = to_vt_gesture_geometry(geometry);
+        if let Ok(Some(sel)) =
+            self.gesture_drag.apply(&mut self.gesture, &self.term, grid_ref, vt_geom)
+        {
+            let _ = self.term.set_selection(Some(&sel));
+            self.force_rebuild = true;
+        }
+        self.gesture.autoscroll(&self.term).map(from_vt_autoscroll).unwrap_or_default()
+    }
+
+    /// Advances an active drag-selection edge autoscroll tick, scrolling the viewport and extending
+    /// the selection cleanly into scrollback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gesture_autoscroll_tick(
+        &mut self,
+        x_px: f64,
+        y_px: f64,
+        col: u16,
+        row: u16,
+        rectangle: bool,
+        geometry: GestureGeometry,
+    ) -> AutoscrollDirection {
+        let dir = self.gesture.autoscroll(&self.term).map(from_vt_autoscroll).unwrap_or_default();
+        match dir {
+            AutoscrollDirection::Up => self.scroll_lines(-1),
+            AutoscrollDirection::Down => self.scroll_lines(1),
+            AutoscrollDirection::None => return AutoscrollDirection::None,
+        }
+        let vp_coord = PointCoordinate {
+            x: col.min(self.cols().saturating_sub(1)),
+            y: u32::from(row.min(self.rows().saturating_sub(1))),
+        };
+        let _ = self.gesture_autoscroll.set_position(x_px, y_px);
+        let _ = self.gesture_autoscroll.set_rectangle(rectangle);
+        let vt_geom = to_vt_gesture_geometry(geometry);
+        if let Ok(Some(sel)) =
+            self.gesture_autoscroll.apply(&mut self.gesture, &self.term, vp_coord, vt_geom)
+        {
+            let _ = self.term.set_selection(Some(&sel));
+            self.force_rebuild = true;
+        }
+        self.gesture.autoscroll(&self.term).map(from_vt_autoscroll).unwrap_or_default()
+    }
+
+    /// Completes a pointer selection gesture, returning whether dragging occurred.
+    pub fn gesture_release(&mut self, cell: Option<(u16, u16)>) -> bool {
+        let dragged = self.gesture.dragged(&self.term).unwrap_or(false);
+        let max_x = self.cols().saturating_sub(1);
+        let max_y = self.rows().saturating_sub(1);
+        let grid_ref = cell.and_then(|(c, r)| {
+            self.term
+                .grid_ref(Point::Viewport(PointCoordinate {
+                    x: c.min(max_x),
+                    y: u32::from(r.min(max_y)),
+                }))
+                .ok()
+        });
+        let _ = self.gesture_release.apply(&mut self.gesture, &self.term, grid_ref);
+        dragged
+    }
+
+    /// Triggers a deep-press (force-touch) word selection gesture at the active gesture anchor.
+    pub fn gesture_deep_press(&mut self) -> bool {
+        if let Ok(Some(sel)) = self.gesture_deep_press.apply(&mut self.gesture, &self.term) {
+            let _ = self.term.set_selection(Some(&sel));
+            self.force_rebuild = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Resets any active selection gesture state and eagerly frees tracked grid references.
+    pub fn gesture_reset(&mut self) {
+        self.gesture.reset(&self.term);
     }
 
     /// Selects all content across scrollback and the active screen.
@@ -2222,7 +2670,6 @@ impl GhosttyEngine {
         let _ = restored.set_scrollback_max_bytes(Some(self.max_scrollback_bytes));
         let _ = restored.set_scrollback_max_lines(Some(self.max_scrollback_lines));
         let _ = restored.set_continuation_max_bytes(65_536);
-        restored.set_xtversion(Some(format!("cpui-ghostty {}", env!("CARGO_PKG_VERSION"))));
         restored.set_clipboard_write_policy(if self.clipboard_write_allowed {
             ClipboardWritePolicy::Allow
         } else {
@@ -2241,6 +2688,7 @@ impl GhosttyEngine {
             return false;
         };
 
+        self.gesture.reset(&self.term);
         self.cols = restored.cols().unwrap_or(self.cols);
         self.rows = restored.rows().unwrap_or(self.rows);
         self.term = restored;
@@ -2290,7 +2738,15 @@ impl GhosttyEngine {
         if !self.is_mouse_tracking() {
             return;
         }
-        if !pressed && matches!(button, MouseButton::WheelUp | MouseButton::WheelDown) {
+        if !pressed
+            && matches!(
+                button,
+                MouseButton::WheelUp
+                    | MouseButton::WheelDown
+                    | MouseButton::WheelLeft
+                    | MouseButton::WheelRight
+            )
+        {
             return;
         }
         let vt_btn = to_vt_mouse_button(button);
@@ -2775,6 +3231,7 @@ impl GhosttyEngine {
     /// pages, drops unused Kitty Graphics cache entries, and releases lazy DEC 2026 capture state
     /// when not currently held.
     pub fn shrink_to_fit(&mut self) {
+        self.gesture.reset(&self.term);
         let _ = self.compress(CompressionMode::Full);
         self.viewport.shrink_to_fit();
         self.grapheme_scratch.clear();
@@ -3001,10 +3458,14 @@ fn sync_rows_in_place(
     let mut extracted_count = 0usize;
 
     // Pass 1: match clean rows against previous frame's `(RowId, slot)` table and claim their
-    // slots before overwriting any evicted slot.
+    // slots before overwriting any evicted slot (skipping any off-viewport overscan rows).
     if let Ok(mut iter) = row_iter.update(snapshot) {
         let mut idx = 0usize;
         while let Some(row) = iter.next() {
+            let vy = row.viewport_y().unwrap_or(idx as i32);
+            if vy < 0 || vy >= i32::from(rows) {
+                continue;
+            }
             let row_id = row.id().map(|id| id.0).unwrap_or([0, 0]);
             let row_dirty = if dirty == Dirty::Partial {
                 row.dirty().unwrap_or(true)
@@ -3062,6 +3523,10 @@ fn sync_rows_in_place(
     if let Ok(mut iter) = row_iter.update(snapshot) {
         let mut idx = 0usize;
         while let Some(row) = iter.next() {
+            let vy = row.viewport_y().unwrap_or(idx as i32);
+            if vy < 0 || vy >= i32::from(rows) {
+                continue;
+            }
             if idx < viewport.planned_slots.len() && viewport.planned_slots[idx].is_none() {
                 let slot = next_free(&mut viewport.slot_claimed, &mut viewport.row_pool);
                 let row_id = row.id().map(|id| id.0).unwrap_or([0, 0]);
@@ -3571,6 +4036,12 @@ fn to_vt_option_as_alt(mode: OptionAsAlt) -> key::OptionAsAlt {
     }
 }
 
+impl Drop for GhosttyEngine {
+    fn drop(&mut self) {
+        self.gesture.reset(&self.term);
+    }
+}
+
 fn to_vt_mouse_button(button: MouseButton) -> mouse::Button {
     match button {
         MouseButton::Left => mouse::Button::Left,
@@ -3578,6 +4049,45 @@ fn to_vt_mouse_button(button: MouseButton) -> mouse::Button {
         MouseButton::Right => mouse::Button::Right,
         MouseButton::WheelUp => mouse::Button::Four,
         MouseButton::WheelDown => mouse::Button::Five,
+        MouseButton::WheelLeft => mouse::Button::Six,
+        MouseButton::WheelRight => mouse::Button::Seven,
+    }
+}
+
+fn to_vt_gesture_geometry(g: GestureGeometry) -> VtGestureGeometry {
+    VtGestureGeometry {
+        columns: g.columns.max(1),
+        cell_width: g.cell_width.max(1),
+        padding_left: g.padding_left,
+        screen_height: g.screen_height.max(1),
+    }
+}
+
+fn from_vt_autoscroll(a: VtAutoscroll) -> AutoscrollDirection {
+    match a {
+        VtAutoscroll::Up => AutoscrollDirection::Up,
+        VtAutoscroll::Down => AutoscrollDirection::Down,
+        _ => AutoscrollDirection::None,
+    }
+}
+
+fn to_vt_device_attributes(cfg: &DeviceAttributesConfig) -> DeviceAttributes {
+    let mut features = [DeviceAttributeFeature(0); 64];
+    let count = cfg.primary_features.len().min(64);
+    for (slot, &code) in features.iter_mut().take(count).zip(cfg.primary_features.iter()) {
+        *slot = DeviceAttributeFeature(code);
+    }
+    DeviceAttributes {
+        primary: PrimaryDeviceAttributes::new(
+            ConformanceLevel(cfg.primary_conformance),
+            &features[..count],
+        ),
+        secondary: SecondaryDeviceAttributes {
+            device_type: DeviceType(cfg.secondary_device_type),
+            firmware_version: cfg.secondary_firmware_version,
+            rom_cartridge: cfg.secondary_rom_cartridge,
+        },
+        tertiary: TertiaryDeviceAttributes { unit_id: cfg.tertiary_unit_id },
     }
 }
 

@@ -6,24 +6,49 @@ use std::path::Path;
 use cpui::{Input, Key, KeyCode, Mods, Shortcut};
 use ghostty_vt::key as vt_key;
 
-use crate::config::OptionAsAlt;
+use crate::config::{KeyBinding, OptionAsAlt, TerminalAction};
 use crate::engine::GhosttyEngine;
 
-/// Local UI actions triggered by terminal shortcuts rather than raw PTY bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Local UI actions triggered by terminal shortcuts or custom [`KeyBinding`] rules rather than raw
+/// PTY bytes.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LocalAction {
-    /// Copy active selection to clipboard.
+    /// Copy active selection as plain text to clipboard.
     Copy,
+    /// Copy active selection formatted as HTML to clipboard.
+    CopyHtml,
+    /// Copy active selection formatted with ANSI VT escapes to clipboard.
+    CopyVt,
     /// Select all content in scrollback and active screen.
     SelectAll,
     /// Clear retained scrollback history.
     ClearScrollback,
+    /// Perform full terminal reset (RIS).
+    Reset,
     /// Scroll viewport by pages (`-1` = page up, `+1` = page down).
     ScrollPage(i32),
+    /// Scroll viewport to the top of scrollback.
+    ScrollToTop,
+    /// Scroll viewport back to the live bottom.
+    ScrollToBottom,
+    /// Increase font size by `delta` logical pixels.
+    IncreaseFontSize(f32),
+    /// Decrease font size by `delta` logical pixels.
+    DecreaseFontSize(f32),
+    /// Reset font size back to the initial configured size.
+    ResetFontSize,
+    /// Jump across OSC 133 semantic prompts (`< 0` previous, `> 0` next).
+    JumpToPrompt(i32),
+    /// Toggle the built-in search bar (`Cmd+F` / `Ctrl+Shift+F`).
+    ToggleSearch,
+    /// Jump to the next search match.
+    SearchNext,
+    /// Jump to the previous search match.
+    SearchPrev,
 }
 
 /// Result of translating one frame's [`cpui::Input`] for a focused terminal.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct InputOutcome {
     /// Whether any PTY input bytes were appended to the output buffer.
     pub wrote_bytes: bool,
@@ -122,6 +147,19 @@ pub fn translate_frame_input(
     has_selection: bool,
     out: &mut Vec<u8>,
 ) -> InputOutcome {
+    translate_frame_input_with_keybinds(engine, input, capture_tab, has_selection, &[], out)
+}
+
+/// Translates one frame of [`cpui::Input`] while honoring custom [`KeyBinding`] rules before
+/// built-in shortcuts (zero allocations when `out` has sufficient capacity).
+pub fn translate_frame_input_with_keybinds(
+    engine: &mut GhosttyEngine,
+    input: &Input,
+    capture_tab: bool,
+    has_selection: bool,
+    keybinds: &[KeyBinding],
+    out: &mut Vec<u8>,
+) -> InputOutcome {
     let apple = is_apple_platform();
     let start_len = out.len();
     let mut outcome = InputOutcome::default();
@@ -137,6 +175,97 @@ pub fn translate_frame_input(
         for &shortcut in &input.shortcuts {
             let mods = shortcut.mods;
 
+            // 0. User-configured custom keybindings take precedence over built-in shortcuts.
+            if let Some(binding) = keybinds.iter().find(|b| b.trigger.matches(shortcut)) {
+                if matches!(shortcut.key, KeyCode::Char(_)) {
+                    consumed_text_via_shortcuts = true;
+                }
+                match &binding.action {
+                    TerminalAction::Unbind => continue,
+                    TerminalAction::SendText(text) => {
+                        out.extend_from_slice(text.as_bytes());
+                        outcome.clear_selection = true;
+                        continue;
+                    }
+                    TerminalAction::SendEsc(seq) => {
+                        out.push(0x1b);
+                        out.extend_from_slice(seq.as_bytes());
+                        outcome.clear_selection = true;
+                        continue;
+                    }
+                    TerminalAction::Copy => {
+                        if has_selection {
+                            outcome.local_action = Some(LocalAction::Copy);
+                        }
+                        continue;
+                    }
+                    TerminalAction::CopyHtml => {
+                        if has_selection {
+                            outcome.local_action = Some(LocalAction::CopyHtml);
+                        }
+                        continue;
+                    }
+                    TerminalAction::CopyVt => {
+                        if has_selection {
+                            outcome.local_action = Some(LocalAction::CopyVt);
+                        }
+                        continue;
+                    }
+                    TerminalAction::SelectAll => {
+                        outcome.local_action = Some(LocalAction::SelectAll);
+                        continue;
+                    }
+                    TerminalAction::ClearScrollback => {
+                        outcome.local_action = Some(LocalAction::ClearScrollback);
+                        continue;
+                    }
+                    TerminalAction::Reset => {
+                        outcome.local_action = Some(LocalAction::Reset);
+                        continue;
+                    }
+                    TerminalAction::IncreaseFontSize(d) => {
+                        outcome.local_action = Some(LocalAction::IncreaseFontSize(*d));
+                        continue;
+                    }
+                    TerminalAction::DecreaseFontSize(d) => {
+                        outcome.local_action = Some(LocalAction::DecreaseFontSize(*d));
+                        continue;
+                    }
+                    TerminalAction::ResetFontSize => {
+                        outcome.local_action = Some(LocalAction::ResetFontSize);
+                        continue;
+                    }
+                    TerminalAction::ScrollPage(p) => {
+                        outcome.local_action = Some(LocalAction::ScrollPage(*p));
+                        continue;
+                    }
+                    TerminalAction::ScrollToTop => {
+                        outcome.local_action = Some(LocalAction::ScrollToTop);
+                        continue;
+                    }
+                    TerminalAction::ScrollToBottom => {
+                        outcome.local_action = Some(LocalAction::ScrollToBottom);
+                        continue;
+                    }
+                    TerminalAction::JumpToPrompt(dir) => {
+                        outcome.local_action = Some(LocalAction::JumpToPrompt(*dir));
+                        continue;
+                    }
+                    TerminalAction::ToggleSearch => {
+                        outcome.local_action = Some(LocalAction::ToggleSearch);
+                        continue;
+                    }
+                    TerminalAction::SearchNext => {
+                        outcome.local_action = Some(LocalAction::SearchNext);
+                        continue;
+                    }
+                    TerminalAction::SearchPrev => {
+                        outcome.local_action = Some(LocalAction::SearchPrev);
+                        continue;
+                    }
+                }
+            }
+
             // Detect clipboard paste shortcut (CPUI already copied clipboard text into `input.text`).
             if is_paste_shortcut(shortcut, apple) {
                 is_paste = true;
@@ -146,6 +275,9 @@ pub fn translate_frame_input(
             // Local terminal UI shortcuts.
             if let Some(action) = classify_local_action(shortcut, apple, alt_screen, has_selection)
             {
+                if matches!(shortcut.key, KeyCode::Char(_)) {
+                    consumed_text_via_shortcuts = true;
+                }
                 outcome.local_action = Some(action);
                 continue;
             }
@@ -329,30 +461,73 @@ fn classify_local_action(
     has_selection: bool,
 ) -> Option<LocalAction> {
     let m = shortcut.mods;
-    // Shift+PageUp / Shift+PageDown scroll primary scrollback buffer.
+    // Shift+PageUp / Shift+PageDown / Shift+Home / Shift+End scroll primary scrollback buffer.
     if !alt_screen && m.shift && !m.ctrl && !m.alt && !m.cmd {
         match shortcut.key {
             KeyCode::Named(Key::PageUp) => return Some(LocalAction::ScrollPage(-1)),
             KeyCode::Named(Key::PageDown) => return Some(LocalAction::ScrollPage(1)),
+            KeyCode::Named(Key::Home) => return Some(LocalAction::ScrollToTop),
+            KeyCode::Named(Key::End) => return Some(LocalAction::ScrollToBottom),
+            _ => {}
+        }
+    }
+
+    // Cross-platform Ctrl+Shift+Up/Down jumps across OSC 133 semantic prompts.
+    if !alt_screen && m.ctrl && m.shift && !m.alt && !m.cmd {
+        match shortcut.key {
+            KeyCode::Named(Key::Up) => return Some(LocalAction::JumpToPrompt(-1)),
+            KeyCode::Named(Key::Down) => return Some(LocalAction::JumpToPrompt(1)),
             _ => {}
         }
     }
 
     if apple {
+        // Cmd+Up / Cmd+Down jump across semantic prompts; Cmd+Shift+G jumps to prev search match.
+        if m.cmd && !m.ctrl && !m.alt && m.shift {
+            return match shortcut.key {
+                KeyCode::Char('g') | KeyCode::Char('G') => Some(LocalAction::SearchPrev),
+                KeyCode::Char('+') | KeyCode::Char('=') => Some(LocalAction::IncreaseFontSize(1.0)),
+                KeyCode::Named(Key::Up) if !alt_screen => Some(LocalAction::JumpToPrompt(-1)),
+                KeyCode::Named(Key::Down) if !alt_screen => Some(LocalAction::JumpToPrompt(1)),
+                _ => None,
+            };
+        }
         if m.cmd && !m.ctrl && !m.alt && !m.shift {
             return match shortcut.key {
                 KeyCode::Char('c') if has_selection => Some(LocalAction::Copy),
                 KeyCode::Char('a') => Some(LocalAction::SelectAll),
                 KeyCode::Char('k') => Some(LocalAction::ClearScrollback),
+                KeyCode::Char('f') => Some(LocalAction::ToggleSearch),
+                KeyCode::Char('g') => Some(LocalAction::SearchNext),
+                KeyCode::Char('+') | KeyCode::Char('=') => Some(LocalAction::IncreaseFontSize(1.0)),
+                KeyCode::Char('-') => Some(LocalAction::DecreaseFontSize(1.0)),
+                KeyCode::Char('0') => Some(LocalAction::ResetFontSize),
+                KeyCode::Named(Key::Up) if !alt_screen => Some(LocalAction::JumpToPrompt(-1)),
+                KeyCode::Named(Key::Down) if !alt_screen => Some(LocalAction::JumpToPrompt(1)),
                 _ => None,
             };
         }
-    } else if m.ctrl && m.shift && !m.alt && !m.cmd {
-        return match shortcut.key {
-            KeyCode::Char('c') if has_selection => Some(LocalAction::Copy),
-            KeyCode::Char('a') => Some(LocalAction::SelectAll),
-            _ => None,
-        };
+    } else {
+        if m.ctrl && !m.alt && !m.cmd && !m.shift {
+            return match shortcut.key {
+                KeyCode::Char('+') | KeyCode::Char('=') => Some(LocalAction::IncreaseFontSize(1.0)),
+                KeyCode::Char('-') => Some(LocalAction::DecreaseFontSize(1.0)),
+                KeyCode::Char('0') => Some(LocalAction::ResetFontSize),
+                _ => None,
+            };
+        }
+        if m.ctrl && m.shift && !m.alt && !m.cmd {
+            return match shortcut.key {
+                KeyCode::Char('c') | KeyCode::Char('C') if has_selection => Some(LocalAction::Copy),
+                KeyCode::Char('a') | KeyCode::Char('A') => Some(LocalAction::SelectAll),
+                KeyCode::Char('f') | KeyCode::Char('F') => Some(LocalAction::ToggleSearch),
+                KeyCode::Char('g') | KeyCode::Char('G') => Some(LocalAction::SearchPrev),
+                KeyCode::Char('+') | KeyCode::Char('=') => Some(LocalAction::IncreaseFontSize(1.0)),
+                KeyCode::Char('-') => Some(LocalAction::DecreaseFontSize(1.0)),
+                KeyCode::Char('0') => Some(LocalAction::ResetFontSize),
+                _ => None,
+            };
+        }
     }
 
     None
