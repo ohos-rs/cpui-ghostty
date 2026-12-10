@@ -1021,11 +1021,14 @@ impl Terminal {
         // 5. Place stacked Custom (direct Frame painter) + zero-command Canvas (focus/IME/AccessKit)
         //    + optional floating search bar (zero UI cost when closed).
         let response = ui.stack().w(width).h(height).children(|ui| {
-            let mut opts = CustomOptions::new().revision(paint_rev);
-            if is_opaque {
-                opts = opts.opaque();
+            {
+                let mut area = ui.custom_area(self.tag, Sizing::FILL, Sizing::FILL);
+                area = area.revision(paint_rev);
+                if is_opaque {
+                    area = area.opaque();
+                }
+                drop(area);
             }
-            ui.custom(self.tag, Sizing::FILL, Sizing::FILL, opts);
             let mut canvas = ui
                 .canvas(Sizing::FILL, Sizing::FILL)
                 .keys(TERMINAL_KEYS)
