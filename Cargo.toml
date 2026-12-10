@@ -23,7 +23,7 @@ serde = ["dep:serde"]
 all-features = true
 
 [dependencies]
-cpui = "0.1.2"
+cpui = "0.2.0"
 serde = { version = "1", features = ["derive"], optional = true }
 unicode-width = "0.2"
 
