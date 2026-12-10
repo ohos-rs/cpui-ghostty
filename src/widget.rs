@@ -21,7 +21,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cpui::{
-    Color, CursorIcon, CustomOptions, Font, Frame, Key, Rect, Response, Sizing, Ui, Waker,
+    Color, CursorIcon, Font, Frame, Key, Rect, Response, Sizing, Ui, Waker,
     accesskit::Role,
 };
 
