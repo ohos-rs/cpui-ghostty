@@ -15,7 +15,7 @@
 
 use std::ops::Range;
 
-use cpui::{Color, Font, FontKind, Frame, Rect, Stroke};
+use cpui::{Color, Font, FontKind, Frame, Metrics, Rect, Stroke};
 use unicode_width::UnicodeWidthChar;
 
 use crate::config::{CursorStyle, TerminalConfig};
@@ -72,10 +72,8 @@ impl CellMetrics {
         }
     }
 
-    /// Computes exact cell metrics from `frame` and `config`.
-    pub fn measure(frame: &Frame<'_>, config: &TerminalConfig) -> Self {
-        let font = Font::new(config.font_kind, config.font_size);
-        let m = frame.metrics(font);
+    /// Computes exact cell metrics from CPUI font [`Metrics`], display `scale`, and `config`.
+    pub fn from_cpui_metrics(m: Metrics, scale: f32, config: &TerminalConfig) -> Self {
         let cell_width = m.cell.max(1.0);
         let base_h = (m.ascent + m.descent).max(config.font_size);
         let line_height = (base_h * config.line_height).ceil().max(1.0);
@@ -85,9 +83,15 @@ impl CellMetrics {
             ascent: m.ascent,
             descent: m.descent,
             x_height: m.x_height.max(config.font_size * 0.45),
-            scale: frame.scale().max(1.0),
+            scale: scale.max(1.0),
             measured: true,
         }
+    }
+
+    /// Computes exact cell metrics from `frame` and `config`.
+    pub fn measure(frame: &Frame<'_>, config: &TerminalConfig) -> Self {
+        let font = Font::new(config.font_kind, config.font_size);
+        Self::from_cpui_metrics(frame.metrics(font), frame.scale(), config)
     }
 
     /// Computes the `(cols, rows)` cell grid that fits inside `rect` with uniform `padding`.
@@ -1956,7 +1960,7 @@ fn draw_kitty_layer(
     }
 }
 
-/// Computes the IME caret rectangle in canvas-local coordinates for [`cpui::Painter::ime_caret`].
+/// Computes the IME caret rectangle in widget-local coordinates for [`cpui::Ui::set_ime_caret`].
 pub fn ime_caret_rect(
     vp: &ViewportBuffer,
     padding: f32,
@@ -1967,7 +1971,7 @@ pub fn ime_caret_rect(
     ime_caret_rect_xy(vp, padding, padding, metrics, preedit, preedit_cursor)
 }
 
-/// Computes the IME caret rectangle in canvas-local coordinates using independent `(pad_x, pad_y)`.
+/// Computes the IME caret rectangle in widget-local coordinates using independent `(pad_x, pad_y)`.
 pub fn ime_caret_rect_xy(
     vp: &ViewportBuffer,
     pad_x: f32,

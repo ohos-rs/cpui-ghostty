@@ -10,7 +10,7 @@ Combines **Ghostty's native `libghostty-vt` parser/state engine** (as used in `n
 - **Zero-allocation steady state**:
   - In-place 2-pass `ViewportBuffer` row slot pool (`RowId` + pre-update terminal row dirty tracking) reuses untouched rows across both partial updates (`97.3%` hit rate) and scrolling (`94.6%` hit rate) with zero `Arc` / `HashMap` churn.
   - Inline 64-entry direct-mapped ligature probe cache eliminates repeated `cpui-render` ligature cache allocations on non-ligated operators and fonts.
-  - `CustomOptions::new().opaque().revision(rev)` skips background fill and reports **0.0 damaged pixels** on idle frames.
+  - `Ui::custom_area(...).opaque().revision(rev)` skips background fill and reports **0.0 damaged pixels** on idle frames.
 - **Bounded memory**:
   - Lazy paged `libghostty-vt` scrollback governed by `scrollback_lines` + adaptive byte ceiling (`scrollback_max_bytes`), plus native `libghostty-vt` cold-page memory compression (`Terminal::compress`, incremental when idle and full on `shrink_to_fit()`).
   - Bounded LRU RGBA texture cache AND native Zig-side storage/APC/security caps (`kitty_storage_limit_bytes`, file/shm transfer policies) for Kitty Graphics Protocol (`kitty-graphics` feature).
@@ -124,7 +124,7 @@ Measured on Apple Silicon (`cargo test --release --test perf -- --nocapture` and
 
 - [`src/engine.rs`](src/engine.rs): `GhosttyEngine` wrapping `ghostty-vt` with 2-pass reusable `ViewportBuffer` slot pool, DEC 2026 synchronized hold capture, bounded LRU Kitty Graphics cache, OSC 8/52/133, search, selection, link detection, and CRC binary snapshots.
 - [`src/render.rs`](src/render.rs): Direct zero-alloc `cpui::Frame` renderer with inline ligature probe cache, pixel-exact Block Elements & Powerline vector geometry, 5 underline styles, WCAG 2.1 contrast adjustment, inverted-ink cursor, inline IME preedit, scrollbar, and 3-layer Kitty image compositing.
-- [`src/widget.rs`](src/widget.rs): `Terminal` CPUI widget pairing `Ui::custom(..., CustomOptions::new().opaque().revision(rev))` with a zero-command `Ui::canvas` overlay for focus/Tab capture/IME/AccessKit, plus a shared ~2 Hz lazy blink scheduler (0% CPU when unfocused).
+- [`src/widget.rs`](src/widget.rs): `Terminal` CPUI widget built on a single `Ui::custom_area(...).opaque().revision(rev)` node with native focus/Tab capture/IME (`Ui::set_ime_caret`)/AccessKit, live `Ui::font_system()` metrics, and native `Ui::request_repaint_after` scheduling (0% CPU and zero extra timer threads when idle).
 - [`src/input.rs`](src/input.rs): `cpui::Input` → `ghostty-vt` key/paste/file-drop translator with `Ctrl+Space` synthetic-space deduplication and platform copy/paste shortcuts.
 - [`src/pty.rs`](src/pty.rs): Bounded `256 KiB` backpressured `PtySession` with 128 KiB stack worker threads, `xterm-ghostty` terminfo setup, and coalesced `cpui::Waker`.
 - [`src/theme.rs`](src/theme.rs) & [`src/config.rs`](src/config.rs): Theme presets, `cpui::Theme` adapter, WCAG 2.1 contrast helpers, and low-memory `TerminalConfig`.

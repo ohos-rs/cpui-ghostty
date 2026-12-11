@@ -60,10 +60,11 @@ pub struct InputOutcome {
     pub local_action: Option<LocalAction>,
 }
 
-/// Keys claimed by the terminal canvas while focused so they do not leak to outer CPUI widgets.
+/// Keys claimed by the terminal area while focused so they do not leak to outer CPUI widgets.
 pub const TERMINAL_KEYS: &[Key] = &[
     Key::Backspace,
     Key::Delete,
+    Key::Insert,
     Key::Left,
     Key::Right,
     Key::Up,
@@ -73,6 +74,8 @@ pub const TERMINAL_KEYS: &[Key] = &[
     Key::SelectAll,
     Key::Copy,
     Key::Cut,
+    Key::Undo,
+    Key::Redo,
     Key::Home,
     Key::End,
     Key::Enter,
@@ -443,6 +446,10 @@ pub fn translate_frame_input_with_keybinds(
 
 fn is_paste_shortcut(shortcut: Shortcut, apple: bool) -> bool {
     let m = shortcut.mods;
+    if !apple && shortcut.key == KeyCode::Named(Key::Insert) {
+        // CPUI puts clipboard text in `input.text` on Shift+Insert outside Apple platforms.
+        return m.shift && !m.ctrl && !m.alt && !m.cmd;
+    }
     if shortcut.key != KeyCode::Char('v') {
         return false;
     }
@@ -642,6 +649,7 @@ fn cpui_keycode_to_vt_key(code: KeyCode) -> vt_key::Key {
         KeyCode::Named(key) => match key {
             Key::Backspace => VK::Backspace,
             Key::Delete => VK::Delete,
+            Key::Insert => VK::Insert,
             Key::Left | Key::WordLeft => VK::ArrowLeft,
             Key::Right | Key::WordRight => VK::ArrowRight,
             Key::Up => VK::ArrowUp,
@@ -806,6 +814,21 @@ mod tests {
         input.text.push_str("echo hi");
         translate_frame_input(&mut eng, &input, true, false, &mut out);
         assert_eq!(out, b"\x1b[200~echo hi\x1b[201~");
+        // Insert key encodes CSI 2 ~
+        out.clear();
+        let mut input = Input::default();
+        input.shortcuts.push(Shortcut::new(Key::Insert));
+        input.keys.push(Key::Insert);
+        translate_frame_input(&mut eng, &input, true, false, &mut out);
+        assert_eq!(out, b"\x1b[2~");
+    }
+
+    #[test]
+    fn shift_insert_paste_classification_matches_platform() {
+        let shift_ins = Shortcut::new(Key::Insert).shift();
+        assert!(!is_paste_shortcut(shift_ins, true));
+        assert!(is_paste_shortcut(shift_ins, false));
+        assert!(!is_paste_shortcut(Shortcut::new(Key::Insert), false));
     }
 
     #[test]
