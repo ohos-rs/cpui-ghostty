@@ -11,10 +11,9 @@
 //!
 //! - **Zero GPU context**: renders directly onto [`cpui::Frame`] reusing CPUI's glyph cache and
 //!   parallel band compositor.
-//! - **Zero idle CPU & zero steady-state allocations**: pairs [`cpui::Ui::custom`] with
-//!   `CustomOptions::new().opaque().revision(...)` and an in-place reusable [`ViewportBuffer`] slot
-//!   pool so idle frames skip redraw completely and scrolling/partial updates perform zero heap
-//!   allocations.
+//! - **Zero idle CPU & zero steady-state allocations**: pairs [`cpui::Ui::custom_area`] with
+//!   `.opaque().revision(...)` and an in-place reusable [`ViewportBuffer`] slot pool so idle frames
+//!   skip redraw completely and scrolling/partial updates perform zero heap allocations.
 //! - **Bounded memory**: configurable scrollback byte ceiling, bounded LRU Kitty Graphics RGBA
 //!   cache, and a 256 KiB backpressured PTY queue with coalesced [`cpui::Waker`] notifications.
 //!

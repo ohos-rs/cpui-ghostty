@@ -4,26 +4,20 @@
 //! # Architecture
 //!
 //! [`Terminal::show`] places a [`cpui::Ui::stack`] containing:
-//! 1. A [`cpui::Ui::custom`] node with `CustomOptions::new().opaque().revision(rev)` so CPUI skips
-//!    background fills underneath the terminal AND skips repainting completely whenever the
-//!    terminal state is idle.
-//! 2. A zero-command transparent [`cpui::Ui::canvas`] overlay that gives the terminal native CPUI
-//!    focus, Tab capture, OS IME + exact cursor candidate positioning, AccessKit
-//!    `Role::Terminal`, pointer hit testing, and touch grab — with zero draw command recording.
+//! 1. A single [`cpui::Ui::custom_area`] node configured with `.opaque()` (when opaque),
+//!    `.revision(rev)`, `.keys(...)`, `.ime()`, and AccessKit `Role::Terminal` — giving the
+//!    terminal direct [`cpui::Frame`] rendering, skipped background fills, zero idle damage,
+//!    native CPUI focus, Tab capture, OS IME + exact cursor candidate positioning via
+//!    [`cpui::Ui::set_ime_caret`], pointer hit testing, and touch grab without a second overlay.
+//! 2. An optional floating search bar declared only while open (zero UI cost when closed).
 //!
 //! Inside [`cpui::App::paint`], call [`Terminal::paint`] (or [`Terminal::paint_if`]) to render the
 //! viewport directly onto [`cpui::Frame`].
 
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use cpui::{
-    Color, CursorIcon, CustomOptions, Font, Frame, Key, Rect, Response, Sizing, Ui, Waker,
-    accesskit::Role,
-};
+use cpui::{Color, CursorIcon, Font, Frame, Key, Rect, Response, Sizing, Ui, accesskit::Role};
 
 use crate::config::{CopyOnSelect, CursorStyle, TerminalConfig, ThemeSource};
 use crate::engine::{
@@ -44,7 +38,7 @@ use crate::pty::{PtyConfig, PtySession};
 
 /// Drag-selection edge autoscroll tick interval in milliseconds.
 const AUTOSCROLL_INTERVAL_MS: u64 = 35;
-/// Logical pixels per discrete mouse wheel notch in CPUI (`LINE_SCROLL` in `cpui/src/app/view.rs`).
+/// Nominal logical pixels per discrete mouse wheel notch for converting wheel deltas into lines.
 const WHEEL_NOTCH_PX: f32 = 40.0;
 
 /// Per-frame output returned by [`Terminal::show`] and [`Terminal::show_sized`].
@@ -96,106 +90,6 @@ impl TerminalResponse<'_> {
     }
 }
 
-/// Shared lazy cursor-blink timer so focused blinking terminals wake CPUI at ~2 Hz instead of
-/// spinning at 60-120 Hz via `ui.request_repaint()`.
-struct BlinkTarget {
-    active: AtomicBool,
-    /// Deadline in nanoseconds relative to `BlinkScheduler::epoch` (`0` = none).
-    deadline_ns: AtomicU64,
-    waker: Mutex<Option<Waker>>,
-}
-
-struct BlinkScheduler {
-    epoch: Instant,
-    targets: Mutex<Vec<Weak<BlinkTarget>>>,
-    notify: Condvar,
-}
-
-impl BlinkScheduler {
-    fn global() -> &'static BlinkScheduler {
-        static SCHEDULER: OnceLock<BlinkScheduler> = OnceLock::new();
-        SCHEDULER.get_or_init(|| {
-            let sched = BlinkScheduler {
-                epoch: Instant::now(),
-                targets: Mutex::new(Vec::new()),
-                notify: Condvar::new(),
-            };
-            let _ = thread::Builder::new()
-                .name(String::from("cpui-ghostty-blink"))
-                .stack_size(64 * 1024)
-                .spawn(Self::run_loop);
-            sched
-        })
-    }
-
-    fn register(target: &Arc<BlinkTarget>) {
-        let sched = Self::global();
-        let mut list = sched.targets.lock().unwrap_or_else(|e| e.into_inner());
-        list.retain(|w| w.strong_count() > 0);
-        list.push(Arc::downgrade(target));
-        sched.notify.notify_one();
-    }
-
-    fn wake_loop() {
-        if let Some(sched) = Self::try_global() {
-            sched.notify.notify_one();
-        }
-    }
-
-    fn try_global() -> Option<&'static BlinkScheduler> {
-        // Only wake if already initialized.
-        Some(Self::global())
-    }
-
-    fn now_ns(&self) -> u64 {
-        self.epoch.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
-    }
-
-    fn run_loop() {
-        let sched = Self::global();
-        loop {
-            let mut list = sched.targets.lock().unwrap_or_else(|e| e.into_inner());
-            let now = sched.now_ns();
-            let mut next_wait_ns: Option<u64> = None;
-
-            list.retain(|weak| {
-                let Some(t) = weak.upgrade() else {
-                    return false;
-                };
-                if !t.active.load(Ordering::Acquire) {
-                    return true;
-                }
-                let deadline = t.deadline_ns.load(Ordering::Acquire);
-                if deadline == 0 {
-                    return true;
-                }
-                if now >= deadline {
-                    t.deadline_ns.store(0, Ordering::Release);
-                    if let Ok(guard) = t.waker.try_lock()
-                        && let Some(waker) = guard.as_ref()
-                    {
-                        waker.wake();
-                    }
-                } else {
-                    let rem = deadline - now;
-                    next_wait_ns = Some(next_wait_ns.map_or(rem, |cur| cur.min(rem)));
-                }
-                true
-            });
-
-            match next_wait_ns {
-                Some(ns) => {
-                    let dur = Duration::from_nanos(ns.clamp(1_000_000, 2_000_000_000));
-                    drop(sched.notify.wait_timeout(list, dur).unwrap_or_else(|e| e.into_inner()));
-                }
-                None => {
-                    drop(sched.notify.wait(list).unwrap_or_else(|e| e.into_inner()));
-                }
-            }
-        }
-    }
-}
-
 /// First-class Ghostty terminal component for [`cpui`].
 pub struct Terminal {
     tag: u32,
@@ -207,6 +101,7 @@ pub struct Terminal {
     #[cfg(feature = "pty")]
     waker_attached: bool,
     metrics: CellMetrics,
+    font_revision: u64,
     paint_scratch: PaintScratch,
     pty_rx_scratch: Vec<u8>,
     outbound: Vec<u8>,
@@ -222,7 +117,6 @@ pub struct Terminal {
     /// Cursor blink phase anchored to the last input/focus event.
     blink_epoch_ms: u64,
     cursor_blink_on: bool,
-    blink_target: Option<Arc<BlinkTarget>>,
     /// Active IME preedit mirrored only when changed (zero alloc when unchanged).
     preedit: String,
     preedit_cursor: Option<(usize, usize)>,
@@ -285,6 +179,7 @@ impl Terminal {
             #[cfg(feature = "pty")]
             waker_attached: false,
             metrics,
+            font_revision: u64::MAX,
             paint_scratch: PaintScratch::default(),
             pty_rx_scratch: Vec::new(),
             outbound: Vec::with_capacity(64),
@@ -298,7 +193,6 @@ impl Terminal {
             reclaim_terminal_focus: false,
             blink_epoch_ms: 0,
             cursor_blink_on: true,
-            blink_target: None,
             preedit: String::new(),
             preedit_cursor: None,
             preedit_rev: 0,
@@ -985,6 +879,21 @@ impl Terminal {
         }
         let bell_rem_ms = self.update_visual_bell(now_ms);
 
+        // Keep cell metrics in sync with CPUI's live FontSystem & DPI scale before layout/IME.
+        let font_rev = ui.font_system().revision();
+        let scale = ui.scale_factor().max(1.0);
+        if !self.metrics.measured
+            || self.font_revision != font_rev
+            || (self.metrics.scale - scale).abs() > 0.01
+        {
+            let font = Font::new(self.config.font_kind, self.config.font_size);
+            let m = ui.font_system().metrics(font);
+            if m.cell > 0.5 {
+                self.metrics = CellMetrics::from_cpui_metrics(m, scale, &self.config);
+                self.font_revision = font_rev;
+            }
+        }
+
         let (pad_x, pad_y) = self.config.effective_padding();
         let ime_caret = if allow_ime {
             ime_caret_rect_xy(
@@ -1008,44 +917,31 @@ impl Terminal {
         }
 
         let paint_rev = self.paint_revision();
-        let font_kind = self.config.font_kind;
-        let font_size = self.config.font_size;
-        let metrics_measured = self.metrics.measured;
         let is_opaque = self.config.background_opacity >= 0.999;
-        let mut measured_cell_w = 0.0f32;
         let mut search_bar_action: Option<SearchBarAction> = None;
         let search_visible = self.search_open && self.config.built_in_search_bar;
         let search_focus_req = self.search_focus_requested;
         self.search_focus_requested = false;
 
-        // 5. Place stacked Custom (direct Frame painter) + zero-command Canvas (focus/IME/AccessKit)
+        // 5. Place a single CustomArea (direct Frame painter + native focus/keys/IME/AccessKit)
         //    + optional floating search bar (zero UI cost when closed).
         let response = ui.stack().w(width).h(height).children(|ui| {
-            let mut opts = CustomOptions::new().revision(paint_rev);
-            if is_opaque {
-                opts = opts.opaque();
-            }
-            ui.custom(self.tag, Sizing::FILL, Sizing::FILL, opts);
-            let mut canvas = ui
-                .canvas(Sizing::FILL, Sizing::FILL)
+            let area_resp = ui
+                .custom_area(self.tag, Sizing::FILL, Sizing::FILL)
+                .revision(paint_rev)
+                .when(is_opaque, |a| a.opaque())
                 .keys(TERMINAL_KEYS)
+                .when(allow_ime, |a| a.ime())
                 .aria_role(Role::Terminal)
-                .aria_label(&self.config.aria_label);
-            if allow_ime {
-                canvas = canvas.ime();
+                .aria_label(&self.config.aria_label)
+                .response();
+            if let Some(caret) = ime_caret {
+                ui.set_ime_caret(&area_resp, caret);
             }
-            let canvas_resp = canvas.paint(|p| {
-                if !metrics_measured {
-                    measured_cell_w = p.measure(Font::new(font_kind, font_size), "0");
-                }
-                if let Some(caret) = ime_caret {
-                    p.ime_caret(caret);
-                }
-            });
             if search_visible {
                 search_bar_action = self.show_search_bar(ui, search_focus_req);
             }
-            canvas_resp
+            area_resp
         });
 
         // Apply floating search bar interactions (live query, Prev/Next, Escape/Close).
@@ -1098,11 +994,6 @@ impl Terminal {
         let now_file_hover = ui.input().file_hover && response.hovered();
         if self.file_hover != now_file_hover {
             self.file_hover = now_file_hover;
-        }
-
-        // Update estimated cell width on frame 1 before `App::paint` provides full Metrics.
-        if !metrics_measured && measured_cell_w > 0.5 {
-            self.metrics.cell_width = measured_cell_w;
         }
 
         // Reclaim focus on Pass 2 if Tab was captured or search bar was just closed.
@@ -1181,14 +1072,11 @@ impl Terminal {
         let autoscroll_rem_ms = (self.drag_active
             && self.autoscroll_dir != AutoscrollDirection::None)
             .then_some(AUTOSCROLL_INTERVAL_MS);
-        self.sync_wake_timer(
-            ui,
-            focused,
-            hold_rem_ms,
-            kitty_anim_rem_ms,
-            autoscroll_rem_ms,
-            bell_rem_ms,
-        );
+        let pending_delay_ms = [hold_rem_ms, kitty_anim_rem_ms, autoscroll_rem_ms, bell_rem_ms]
+            .into_iter()
+            .flatten()
+            .min();
+        self.sync_wake_timer(ui, now_ms, focused, pending_delay_ms);
 
         // 12. Apply clipboard writes from OSC 52 automatically through CPUI.
         let mut title_changed: Option<&str> = None;
@@ -2052,13 +1940,11 @@ impl Terminal {
     }
 
     fn sync_wake_timer(
-        &mut self,
-        ui: &Ui<'_>,
+        &self,
+        ui: &mut Ui<'_>,
+        now_ms: u64,
         focused: bool,
-        hold_rem_ms: Option<u64>,
-        kitty_anim_rem_ms: Option<u64>,
-        autoscroll_rem_ms: Option<u64>,
-        bell_rem_ms: Option<u64>,
+        pending_delay_ms: Option<u64>,
     ) {
         let cursor = self.engine.viewport().cursor;
         let blink_ms = (self.config.cursor_blink
@@ -2067,50 +1953,14 @@ impl Terminal {
             && cursor.in_viewport
             && cursor.blinking
             && self.preedit.is_empty())
-        .then(|| self.config.cursor_blink_interval_ms.max(100));
-
-        let next_delay_ms =
-            [blink_ms, hold_rem_ms, kitty_anim_rem_ms, autoscroll_rem_ms, bell_rem_ms]
-                .into_iter()
-                .flatten()
-                .min();
-
-        let Some(delay_ms) = next_delay_ms else {
-            if let Some(target) = self.blink_target.as_ref()
-                && target.active.swap(false, Ordering::AcqRel)
-            {
-                target.deadline_ns.store(0, Ordering::Release);
-            }
-            return;
-        };
-
-        let target = self.blink_target.get_or_insert_with(|| {
-            let t = Arc::new(BlinkTarget {
-                active: AtomicBool::new(false),
-                deadline_ns: AtomicU64::new(0),
-                waker: Mutex::new(Some(ui.waker())),
-            });
-            BlinkScheduler::register(&t);
-            t
+        .then(|| {
+            let interval = self.config.cursor_blink_interval_ms.max(100);
+            let elapsed = now_ms.saturating_sub(self.blink_epoch_ms);
+            interval - (elapsed % interval)
         });
 
-        let sched = BlinkScheduler::global();
-        let now_ns = sched.now_ns();
-        let next_ns = now_ns.saturating_add(delay_ms.saturating_mul(1_000_000));
-        let cur_deadline = target.deadline_ns.load(Ordering::Acquire);
-        if cur_deadline == 0 || cur_deadline <= now_ns || next_ns + 5_000_000 < cur_deadline {
-            target.deadline_ns.store(next_ns, Ordering::Release);
-            target.active.store(true, Ordering::Release);
-            BlinkScheduler::wake_loop();
-        }
-    }
-}
-
-impl Drop for Terminal {
-    fn drop(&mut self) {
-        if let Some(target) = self.blink_target.as_ref() {
-            target.active.store(false, Ordering::Release);
-            target.deadline_ns.store(0, Ordering::Release);
+        if let Some(delay_ms) = [blink_ms, pending_delay_ms].into_iter().flatten().min() {
+            ui.request_repaint_after(Duration::from_millis(delay_ms.max(1)));
         }
     }
 }

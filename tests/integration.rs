@@ -159,6 +159,12 @@ fn tab_capture_keeps_focus_and_encodes_keys_paste_ime_and_drops() {
     ctx.input.keys.push(Key::Tab);
     let out = ctx.frame(&mut target, &mut app);
     assert!(out.ime, "IME must stay active while terminal is focused");
+    let ime_area = out.ime_area.expect("custom_area + set_ime_caret must report cursor IME area");
+    assert!(
+        ime_area.w > 0.0 && ime_area.w < app.last_rect.w * 0.25 && ime_area.h > 0.0,
+        "IME caret area must track a single cell, got {ime_area:?} inside {:?}",
+        app.last_rect
+    );
     assert!(app.last_focused, "Tab capture must keep focus on terminal");
     assert_eq!(app.last_outbound, b"\t");
 
@@ -195,6 +201,41 @@ fn tab_capture_keeps_focus_and_encodes_keys_paste_ime_and_drops() {
     ctx.input.dropped.push(PathBuf::from("/tmp/my file.txt"));
     ctx.frame(&mut target, &mut app);
     assert_eq!(app.last_outbound, b"'/tmp/my file.txt'");
+}
+
+#[test]
+fn cursor_blink_uses_native_cpui_timed_wakeup_only_while_focused() {
+    use std::time::{Duration, Instant};
+
+    let mut target = Offscreen::new(640.0, 320.0, 1.0).unwrap();
+    let mut ctx = Context::new(Theme::dark());
+    let mut config = TerminalConfig::new().cursor_blink(true);
+    config.cursor_blink_interval_ms = 500;
+    let mut app = SingleTerminalApp::new(config);
+    let t0 = Instant::now();
+
+    // Unfocused terminal must not schedule any wake timer.
+    ctx.input.time = Some(t0);
+    let unfocused = ctx.frame(&mut target, &mut app);
+    assert!(!app.last_focused);
+    assert!(unfocused.wake.is_none(), "unfocused terminal must not schedule wakeups");
+
+    // Clicking focuses the terminal and schedules a native CPUI timed wakeup for the next blink.
+    let r = app.last_rect;
+    ctx.input.pointer = Some((r.x + 24.0, r.y + 24.0));
+    ctx.input.pressed = true;
+    ctx.input.time = Some(t0 + Duration::from_millis(16));
+    let _ = ctx.frame(&mut target, &mut app);
+    ctx.input.released = true;
+    ctx.input.time = Some(t0 + Duration::from_millis(32));
+    let focused = ctx.frame(&mut target, &mut app);
+    assert!(app.last_focused);
+    let wake = focused.wake.expect("focused blinking terminal must schedule a CPUI timed wakeup");
+    assert!(
+        wake > t0 + Duration::from_millis(32) && wake <= t0 + Duration::from_millis(550),
+        "blink wakeup should target the next 500ms phase flip, got {:?}",
+        wake.saturating_duration_since(t0)
+    );
 }
 
 #[test]
