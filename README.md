@@ -24,6 +24,14 @@ Combines **Ghostty's native `libghostty-vt` parser/state engine** (as used in `n
 
 ## Quick Start
 
+Add `cpui-ghostty` and `cpui` to `Cargo.toml`:
+
+```toml
+[dependencies]
+cpui = "0.2"
+cpui-ghostty = "0.2.0"
+```
+
 ```rust
 use cpui::{App, Frame, Options, Rect, Ui};
 use cpui_ghostty::prelude::*;
@@ -102,7 +110,7 @@ cargo run --example split_terminals
 Build headless / remote-only (SSH, WebSocket, embedded log viewer) with minimal dependencies:
 
 ```toml
-cpui-ghostty = { version = "0.1.0", default-features = false }
+cpui-ghostty = { version = "0.2.0", default-features = false }
 ```
 
 ## Measured Performance & Memory
